@@ -316,6 +316,27 @@ struct mokka_store *mokka_host_store(struct pci_dev *pdev)
 	return gpu ? &gpu->store : NULL;
 }
 
+/*
+ * Any driver that matches NVIDIA's vendor ID would otherwise get to probe the
+ * simulated GPUs first. nouveau does, fails, and leaves the device enabled,
+ * which a VMM launcher reads as the device being in use. Devices are added to
+ * the bus before drivers are matched, so the override set here is in time.
+ */
+static int mokka_claim_device(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	struct device *dev = data;
+
+	if (action == BUS_NOTIFY_ADD_DEVICE && mokka_host &&
+	    pci_domain_nr(to_pci_dev(dev)->bus) == mokka_host->domain)
+		device_set_driver_override(dev, MOKKA_VFIO_DRIVER_NAME);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block mokka_claim_nb = {
+	.notifier_call = mokka_claim_device,
+};
+
 int mokka_host_init(struct device *parent, const u16 *device_ids,
 		    unsigned int gpus, u64 bar1_size)
 {
@@ -416,7 +437,9 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 	host->bridge = bridge;
 
 	mokka_host = host;
+	bus_register_notifier(&pci_bus_type, &mokka_claim_nb);
 	ret = mokka_host_scan(bridge);
+	bus_unregister_notifier(&pci_bus_type, &mokka_claim_nb);
 	if (ret) {
 		mokka_host = NULL;
 		pci_free_host_bridge(bridge);
