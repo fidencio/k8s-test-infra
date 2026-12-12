@@ -16,7 +16,46 @@
 
 #define MOKKA_BAR0_SIZE SZ_16M
 #define MOKKA_BAR4_SIZE SZ_32M
-#define MOKKA_BAR1_SIZE SZ_256M
+
+struct mokka_model {
+	u16 device_id;
+	u16 subsystem_id;
+	const char *name;
+	u64 bar1_size;
+};
+
+/*
+ * One entry per Mokka GPU profile, with the PCI identity and BAR1 size that
+ * the profile declares, so that what a guest sees on the bus agrees with what
+ * the mock NVML reports for the same model.
+ */
+static const struct mokka_model mokka_models[] = {
+	{ 0x1eb8, 0x12a2, "T4", SZ_256G },
+	{ 0x20b0, 0x134f, "A100", SZ_64G },
+	{ 0x2330, 0x16c1, "H100", SZ_256G },
+	{ 0x26b9, 0x1851, "L40S", SZ_256G },
+	{ 0x2901, 0x1999, "B200", SZ_256G },
+	{ 0x2941, 0x2046, "GB200", SZ_512G },
+	/* The profile says 768 GiB, which is not a size a BAR can have. */
+	{ 0x31c2, 0x21f1, "GB300", SZ_1T },
+	{ 0x3041, 0x221a, "VR NVL72", SZ_512G },
+};
+
+/* Any device ID is accepted, so that a model missing above still works. */
+static const struct mokka_model mokka_unknown_model = {
+	.name = "unknown",
+	.bar1_size = SZ_256M,
+};
+
+static const struct mokka_model *mokka_model(u16 device_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(mokka_models); i++)
+		if (mokka_models[i].device_id == device_id)
+			return &mokka_models[i];
+	return &mokka_unknown_model;
+}
 
 struct mokka_gpu {
 	u8 cfg[MOKKA_CFG_SIZE];
@@ -195,7 +234,9 @@ static int mokka_host_scan(struct pci_host_bridge *bridge)
 	return 0;
 }
 
-static void mokka_gpu_init(struct mokka_gpu *gpu, u16 device_id)
+static void mokka_gpu_init(struct mokka_gpu *gpu,
+			   const struct mokka_model *model, u16 device_id,
+			   u64 bar1_size)
 {
 	u16 vendor = PCI_VENDOR_ID_NVIDIA;
 
@@ -205,7 +246,8 @@ static void mokka_gpu_init(struct mokka_gpu *gpu, u16 device_id)
 	mokka_put_le16(&gpu->cfg[PCI_CLASS_DEVICE], PCI_CLASS_DISPLAY_3D);
 	gpu->cfg[PCI_HEADER_TYPE] = PCI_HEADER_TYPE_NORMAL;
 	mokka_put_le16(&gpu->cfg[PCI_SUBSYSTEM_VENDOR_ID], vendor);
-	mokka_put_le16(&gpu->cfg[PCI_SUBSYSTEM_ID], device_id);
+	mokka_put_le16(&gpu->cfg[PCI_SUBSYSTEM_ID],
+		       model->subsystem_id ?: device_id);
 
 	mokka_put_le16(&gpu->wmask[PCI_COMMAND],
 		       PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER |
@@ -216,16 +258,16 @@ static void mokka_gpu_init(struct mokka_gpu *gpu, u16 device_id)
 	gpu->wmask[PCI_INTERRUPT_LINE] = 0xff;
 
 	mokka_gpu_bar64(gpu, 0, MOKKA_BAR0_SIZE, false);
-	mokka_gpu_bar64(gpu, 2, MOKKA_BAR1_SIZE, true);
+	mokka_gpu_bar64(gpu, 2, bar1_size, true);
 	mokka_gpu_bar64(gpu, 4, MOKKA_BAR4_SIZE, true);
 }
 
 int mokka_host_init(struct device *parent, const u16 *device_ids,
-		    unsigned int gpus)
+		    unsigned int gpus, u64 bar1_size)
 {
 	struct pci_host_bridge *bridge;
 	struct mokka_host *host;
-	u64 window = 0, align = MOKKA_BAR1_SIZE;
+	u64 window = 0, align = MOKKA_BAR4_SIZE;
 	unsigned int i;
 	int ret;
 
@@ -237,10 +279,16 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 	host->ngpus = gpus;
 	for (i = 0; i < gpus; i++) {
 		struct mokka_gpu *gpu = &host->gpus[i];
+		const struct mokka_model *model = mokka_model(device_ids[i]);
+		u64 bar1 = bar1_size ?: model->bar1_size;
+
+		dev_info(parent, "slot %u: %04x (%s), %llu MiB framebuffer BAR\n",
+			 i + 1, device_ids[i], model->name, bar1 >> 20);
 
 		gpu->devfn = PCI_DEVFN(i + 1, 0);
-		mokka_gpu_init(gpu, device_ids[i]);
-		gpu->bar1_size = MOKKA_BAR1_SIZE;
+		mokka_gpu_init(gpu, model, device_ids[i], bar1);
+		gpu->bar1_size = bar1;
+		align = max(align, bar1);
 	}
 
 	/*
@@ -257,7 +305,9 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 	ret = allocate_resource(&iomem_resource, &host->mem, window, SZ_4G,
 				iomem_resource.end, align, NULL, NULL);
 	if (ret) {
-		dev_err(parent, "no room for %llu MiB of BARs\n", window >> 20);
+		dev_err(parent,
+			"no room for %llu MiB of BARs, try a smaller bar1_size\n",
+			window >> 20);
 		goto err_free;
 	}
 

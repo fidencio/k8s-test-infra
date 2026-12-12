@@ -11,7 +11,7 @@
 struct device;
 
 int mokka_host_init(struct device *parent, const u16 *device_ids,
-		    unsigned int gpus);
+		    unsigned int gpus, u64 bar1_size);
 void mokka_host_exit(void);
 
 #endif
