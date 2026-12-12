@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION
+
+/*
+ * Stands in for the NVIDIA driver in a guest that was given simulated GPUs.
+ * It has the driver's name and the parts of its kernel interface that the
+ * userspace bring-up looks for: the bound PCI devices, the character devices
+ * and the /proc/driver/nvidia tree. Nothing behind them does any work; the
+ * mock NVML library answers every query in userspace.
+ */
+
+#include <linux/cdev.h>
+#include <linux/device.h>
+#include <linux/fs.h>
+#include <linux/idr.h>
+#include <linux/module.h>
+#include <linux/pci.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/utsname.h>
+
+#define NV_MAJOR 195
+#define NV_CTL_MINOR 255
+#define NV_MAX_GPUS 32
+
+/*
+ * The driver being simulated, which the build can set. The mock
+ * NVML library reads it back from /sys/module/nvidia/version, so this is the
+ * one place the guest's driver version is decided.
+ */
+#ifndef MOKKA_DRIVER_VERSION
+#define MOKKA_DRIVER_VERSION "615.71.09"
+#endif
+
+/* The real driver's options are passed on modprobe's command line; accept them. */
+static int NVreg_NvLinkDisable;
+module_param(NVreg_NvLinkDisable, int, 0444);
+static int NVreg_DeviceFileMode;
+module_param(NVreg_DeviceFileMode, int, 0444);
+
+/* Product names as Mokka's profiles report them through NVML. */
+static const struct {
+	u16 device_id;
+	const char *name;
+} nv_models[] = {
+	{ 0x1eb8, "NVIDIA T4" },
+	{ 0x20b0, "NVIDIA A100-SXM4-40GB" },
+	{ 0x2330, "NVIDIA H100 80GB HBM3" },
+	{ 0x26b9, "NVIDIA L40S" },
+	{ 0x2901, "NVIDIA B200" },
+	{ 0x2941, "NVIDIA GB200" },
+	{ 0x31c2, "NVIDIA GB300 NVL" },
+	{ 0x3041, "NVIDIA Graphics Device" },
+};
+
+static const char *nv_model_name(const struct pci_dev *pdev)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(nv_models); i++)
+		if (nv_models[i].device_id == pdev->device)
+			return nv_models[i].name;
+	return "NVIDIA Graphics Device";
+}
+
+struct nv_gpu {
+	struct pci_dev *pdev;
+	int minor;
+	struct proc_dir_entry *proc;
+};
+
+static DEFINE_IDA(nv_minors);
+static struct proc_dir_entry *nv_proc, *nv_proc_gpus;
+
+static int nv_open(struct inode *inode, struct file *file)
+{
+	return 0;
+}
+
+static const struct file_operations nv_fops = {
+	.owner = THIS_MODULE,
+	.open = nv_open,
+	.llseek = noop_llseek,
+};
+
+/*
+ * The real driver leaves its device nodes to userspace, which creates them
+ * world accessible. With no real userspace to do that, devtmpfs has to.
+ */
+static char *nv_devnode(const struct device *dev, umode_t *mode)
+{
+	if (mode)
+		*mode = 0666;
+	return NULL;
+}
+
+static const struct class nv_class = {
+	.name = "nvidia",
+	.devnode = nv_devnode,
+};
+
+static int nv_version_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "NVRM version: NVIDIA UNIX Open Kernel Module for %s  %s  Release Build  (mokka)\n",
+		   utsname()->machine, MOKKA_DRIVER_VERSION);
+	seq_printf(m, "GCC version:  %s\n", CONFIG_CC_VERSION_TEXT);
+	return 0;
+}
+
+static int nv_information_show(struct seq_file *m, void *v)
+{
+	struct nv_gpu *gpu = m->private;
+
+	seq_printf(m, "Model: \t\t %s\n", nv_model_name(gpu->pdev));
+	seq_printf(m, "Bus Type: \t PCIe\n");
+	seq_printf(m, "Bus Location: \t %s\n", pci_name(gpu->pdev));
+	seq_printf(m, "Device Minor: \t %d\n", gpu->minor);
+	seq_printf(m, "GPU Excluded:\t No\n");
+	return 0;
+}
+
+static int nv_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct nv_gpu *gpu;
+	struct device *dev;
+	int ret;
+
+	gpu = devm_kzalloc(&pdev->dev, sizeof(*gpu), GFP_KERNEL);
+	if (!gpu)
+		return -ENOMEM;
+	gpu->pdev = pdev;
+
+	ret = pcim_enable_device(pdev);
+	if (ret)
+		return ret;
+
+	gpu->minor = ida_alloc_max(&nv_minors, NV_MAX_GPUS - 1, GFP_KERNEL);
+	if (gpu->minor < 0)
+		return gpu->minor;
+
+	dev = device_create(&nv_class, &pdev->dev, MKDEV(NV_MAJOR, gpu->minor),
+			    NULL, "nvidia%d", gpu->minor);
+	if (IS_ERR(dev)) {
+		ret = PTR_ERR(dev);
+		goto err_minor;
+	}
+
+	gpu->proc = proc_mkdir(pci_name(pdev), nv_proc_gpus);
+	if (!gpu->proc ||
+	    !proc_create_single_data("information", 0444, gpu->proc,
+				     nv_information_show, gpu)) {
+		ret = -ENOMEM;
+		goto err_dev;
+	}
+
+	pci_set_drvdata(pdev, gpu);
+	return 0;
+
+err_dev:
+	proc_remove(gpu->proc);
+	device_destroy(&nv_class, MKDEV(NV_MAJOR, gpu->minor));
+err_minor:
+	ida_free(&nv_minors, gpu->minor);
+	return ret;
+}
+
+static void nv_remove(struct pci_dev *pdev)
+{
+	struct nv_gpu *gpu = pci_get_drvdata(pdev);
+
+	proc_remove(gpu->proc);
+	device_destroy(&nv_class, MKDEV(NV_MAJOR, gpu->minor));
+	ida_free(&nv_minors, gpu->minor);
+}
+
+static const struct pci_device_id nv_ids[] = {
+	{ PCI_DEVICE_CLASS(PCI_CLASS_DISPLAY_3D << 8, ~0xff),
+	  .vendor = PCI_VENDOR_ID_NVIDIA, .device = PCI_ANY_ID,
+	  .subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID },
+	{ PCI_DEVICE_CLASS(PCI_CLASS_DISPLAY_VGA << 8, ~0xff),
+	  .vendor = PCI_VENDOR_ID_NVIDIA, .device = PCI_ANY_ID,
+	  .subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID },
+	{ }
+};
+MODULE_DEVICE_TABLE(pci, nv_ids);
+
+static struct pci_driver nv_driver = {
+	.name = "nvidia",
+	.id_table = nv_ids,
+	.probe = nv_probe,
+	.remove = nv_remove,
+};
+
+static int __init nv_init(void)
+{
+	struct device *ctl;
+	int ret;
+
+	ret = register_chrdev(NV_MAJOR, "nvidia", &nv_fops);
+	if (ret)
+		return ret;
+
+	ret = class_register(&nv_class);
+	if (ret)
+		goto err_chrdev;
+
+	ctl = device_create(&nv_class, NULL, MKDEV(NV_MAJOR, NV_CTL_MINOR), NULL,
+			    "nvidiactl");
+	if (IS_ERR(ctl)) {
+		ret = PTR_ERR(ctl);
+		goto err_class;
+	}
+
+	ret = -ENOMEM;
+	nv_proc = proc_mkdir("driver/nvidia", NULL);
+	if (!nv_proc)
+		goto err_ctl;
+	nv_proc_gpus = proc_mkdir("gpus", nv_proc);
+	if (!nv_proc_gpus ||
+	    !proc_create_single("version", 0444, nv_proc, nv_version_show))
+		goto err_proc;
+
+	ret = pci_register_driver(&nv_driver);
+	if (ret)
+		goto err_proc;
+	return 0;
+
+err_proc:
+	proc_remove(nv_proc);
+err_ctl:
+	device_destroy(&nv_class, MKDEV(NV_MAJOR, NV_CTL_MINOR));
+err_class:
+	class_unregister(&nv_class);
+err_chrdev:
+	unregister_chrdev(NV_MAJOR, "nvidia");
+	return ret;
+}
+module_init(nv_init);
+
+static void __exit nv_exit(void)
+{
+	pci_unregister_driver(&nv_driver);
+	proc_remove(nv_proc);
+	device_destroy(&nv_class, MKDEV(NV_MAJOR, NV_CTL_MINOR));
+	class_unregister(&nv_class);
+	unregister_chrdev(NV_MAJOR, "nvidia");
+}
+module_exit(nv_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_VERSION(MOKKA_DRIVER_VERSION);
+MODULE_DESCRIPTION("Stand-in for the NVIDIA driver on simulated GPUs");
