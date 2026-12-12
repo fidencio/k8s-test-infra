@@ -93,6 +93,7 @@ vm_fault_t mokka_fsp_fault(struct mokka_store *store, struct vm_fault *vmf);
 
 int mokka_iommu_init(struct device *parent);
 void mokka_iommu_exit(void);
+struct page *mokka_iommu_page(struct device *dev, u64 iova);
 
 int mokka_vfio_init(void);
 void mokka_vfio_exit(void);

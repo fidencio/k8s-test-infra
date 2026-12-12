@@ -21,6 +21,8 @@ struct mokka_domain {
 };
 
 static struct iommu_device mokka_iommu;
+/* The domain each device is attached to, by the device's address. */
+static DEFINE_XARRAY(mokka_attached);
 
 static struct mokka_domain *to_mokka_domain(struct iommu_domain *domain)
 {
@@ -30,7 +32,33 @@ static struct mokka_domain *to_mokka_domain(struct iommu_domain *domain)
 static int mokka_attach_dev(struct iommu_domain *domain, struct device *dev,
 			    struct iommu_domain *old)
 {
+	return xa_err(xa_store(&mokka_attached, (unsigned long)dev,
+			       to_mokka_domain(domain), GFP_KERNEL));
+}
+
+static int mokka_block_dev(struct iommu_domain *domain, struct device *dev,
+			   struct iommu_domain *old)
+{
+	xa_erase(&mokka_attached, (unsigned long)dev);
 	return 0;
+}
+
+/*
+ * The page a device's owner has mapped at an address, for the one kind of
+ * device here that reads and writes its driver's memory. The owner keeps the
+ * page pinned for as long as it is mapped.
+ */
+struct page *mokka_iommu_page(struct device *dev, u64 iova)
+{
+	struct mokka_domain *md = xa_load(&mokka_attached, (unsigned long)dev);
+	void *entry;
+
+	if (!md)
+		return NULL;
+	entry = xa_load(&md->pfns, iova >> PAGE_SHIFT);
+	if (!entry || !pfn_valid(xa_to_value(entry)))
+		return NULL;
+	return pfn_to_page(xa_to_value(entry));
 }
 
 static int mokka_map_pages(struct iommu_domain *domain, unsigned long iova,
@@ -98,7 +126,7 @@ static const struct iommu_domain_ops mokka_paging_ops = {
 };
 
 static const struct iommu_domain_ops mokka_blocking_ops = {
-	.attach_dev = mokka_attach_dev,
+	.attach_dev = mokka_block_dev,
 };
 
 static struct iommu_domain mokka_blocking_domain = {
@@ -185,4 +213,5 @@ void mokka_iommu_exit(void)
 {
 	iommu_device_unregister(&mokka_iommu);
 	iommu_device_sysfs_remove(&mokka_iommu);
+	xa_destroy(&mokka_attached);
 }
