@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION
 
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/sizes.h>
 #include <linux/string.h>
@@ -22,6 +23,26 @@ module_param(bar1_size, ulong, 0444);
 MODULE_PARM_DESC(bar1_size, "Framebuffer BAR size in bytes for every GPU instead of its model's, a power of two");
 
 static struct platform_device *mokka_pdev;
+static DEFINE_MUTEX(mokka_unplug_lock);
+
+/*
+ * The IOMMU core holds a module reference for every device it manages, so the
+ * module cannot be unloaded while the simulated GPUs exist. Removing them is
+ * therefore a separate step that has to come before rmmod.
+ */
+static int mokka_unplug_set(const char *val, const struct kernel_param *kp)
+{
+	mutex_lock(&mokka_unplug_lock);
+	mokka_host_exit();
+	mutex_unlock(&mokka_unplug_lock);
+	return 0;
+}
+
+static const struct kernel_param_ops mokka_unplug_ops = {
+	.set = mokka_unplug_set,
+};
+module_param_cb(unplug, &mokka_unplug_ops, NULL, 0200);
+MODULE_PARM_DESC(unplug, "Write anything to remove the simulated GPUs before unloading");
 
 static int mokka_parse_gpus(u16 *ids)
 {
@@ -54,12 +75,22 @@ static int __init mokka_init(void)
 	if (IS_ERR(mokka_pdev))
 		return PTR_ERR(mokka_pdev);
 
-	ret = mokka_host_init(&mokka_pdev->dev, ids, ngpus, bar1_size);
+	/*
+	 * The IOMMU has to exist before the bus is scanned: a device only gets
+	 * an IOMMU group from the notifier that runs as it is added.
+	 */
+	ret = mokka_iommu_init(&mokka_pdev->dev);
 	if (ret)
 		goto err_pdev;
 
+	ret = mokka_host_init(&mokka_pdev->dev, ids, ngpus, bar1_size);
+	if (ret)
+		goto err_iommu;
+
 	return 0;
 
+err_iommu:
+	mokka_iommu_exit();
 err_pdev:
 	platform_device_unregister(mokka_pdev);
 	return ret;
@@ -69,6 +100,7 @@ module_init(mokka_init);
 static void __exit mokka_exit(void)
 {
 	mokka_host_exit();
+	mokka_iommu_exit();
 	platform_device_unregister(mokka_pdev);
 }
 module_exit(mokka_exit);

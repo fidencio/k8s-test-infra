@@ -262,6 +262,11 @@ static void mokka_gpu_init(struct mokka_gpu *gpu,
 	mokka_gpu_bar64(gpu, 4, MOKKA_BAR4_SIZE, true);
 }
 
+bool mokka_host_owns(struct pci_bus *bus)
+{
+	return mokka_host && bus->ops == &mokka_pci_ops;
+}
+
 int mokka_host_init(struct device *parent, const u16 *device_ids,
 		    unsigned int gpus, u64 bar1_size)
 {
