@@ -84,11 +84,16 @@ struct mokka_store {
 };
 
 /* See connectx.c. */
+#define MOKKA_CX_VECTORS 32
+#define MOKKA_CX_MSIX_TABLE SZ_8M
+#define MOKKA_CX_MSIX_PBA (SZ_8M + SZ_4K)
+
 struct mokka_cx *mokka_cx_alloc(u64 guid);
 void mokka_cx_reset(struct mokka_cx *cx);
 void mokka_cx_free(struct mokka_cx *cx);
 ssize_t mokka_cx_rw(struct mokka_cx *cx, struct device *dev, char __user *buf,
 		    size_t count, loff_t off, bool write);
+long mokka_cx_set_irqs(struct mokka_cx *cx, unsigned long arg);
 
 struct mokka_store *mokka_host_store(struct pci_dev *pdev);
 void mokka_store_free(struct mokka_store *store);

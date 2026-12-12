@@ -8,15 +8,18 @@
  * GUID, and only the real driver can show one.
  *
  * Nothing moves a packet. What is here is the conversation the driver has
- * with firmware before it would: the registers at the start of BAR0 and the
- * command queue the driver keeps in its own memory. The layouts are the
- * driver's own, from <linux/mlx5>.
+ * with firmware before it would: the registers at the start of BAR0, the
+ * command queue the driver keeps in its own memory, the event queues the
+ * answers are announced on once the driver asks for that, and the
+ * interrupts that go with them. The layouts are the driver's own, from
+ * <linux/mlx5>.
  *
  * Every access to BAR0 comes here as a read or a write, never through a
  * mapping, so a command is carried out while the driver's write of the
  * doorbell is still in progress.
  */
 
+#include <linux/eventfd.h>
 #include <linux/highmem.h>
 #include <linux/mlx5/device.h>
 #include <linux/mlx5/driver.h>
@@ -25,12 +28,17 @@
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/vfio.h>
+#include <linux/vfio_pci_core.h>
 
 #include "mokka.h"
 
 #define CX_LOG_CMDS 5
 #define CX_LOG_STRIDE 6
 #define CX_CMDIF_REV 5
+#define CX_EQS 64
+#define CX_EQ_PAGES 128
+#define CX_EQE_SIZE 64
 /* UAR pages are handed out from a part of BAR0 that holds nothing else. */
 #define CX_FIRST_UAR 256
 #define CX_UARS 512
@@ -40,6 +48,17 @@
  * from, and connections can be managed.
  */
 #define CX_CAP_MASK (BIT(1) | BIT(16))
+
+struct mokka_cx_eq {
+	bool valid;
+	u8 intr;
+	u8 log_size;
+	u8 page_shift;
+	u32 pi;
+	u64 events;
+	unsigned int npages;
+	u64 pages[CX_EQ_PAGES];
+};
 
 struct mokka_cx {
 	struct mutex lock;
@@ -51,6 +70,8 @@ struct mokka_cx {
 	u32 next_id;
 	u32 next_uar;
 	u32 cap_mask;
+	struct mokka_cx_eq eq[CX_EQS];
+	struct eventfd_ctx *irq[MOKKA_CX_VECTORS];
 };
 
 struct mokka_cx *mokka_cx_alloc(u64 guid)
@@ -68,7 +89,15 @@ struct mokka_cx *mokka_cx_alloc(u64 guid)
 /* The device as it is before a driver has touched it. */
 void mokka_cx_reset(struct mokka_cx *cx)
 {
+	unsigned int i;
+
 	mutex_lock(&cx->lock);
+	for (i = 0; i < MOKKA_CX_VECTORS; i++) {
+		if (cx->irq[i])
+			eventfd_ctx_put(cx->irq[i]);
+		cx->irq[i] = NULL;
+	}
+	memset(cx->eq, 0, sizeof(cx->eq));
 	cx->cmdq_h = 0;
 	cx->cmdq_l = 0;
 	cx->issi = 0;
@@ -137,9 +166,74 @@ static int cx_mailbox_rw(struct device *dev, u64 block, void *buf, size_t len,
 	return 0;
 }
 
+static void cx_post_event(struct mokka_cx *cx, struct device *dev,
+			  struct mokka_cx_eq *eq, u8 type, const void *data,
+			  size_t len)
+{
+	struct mlx5_eqe eqe = { .type = type };
+	u32 nent = 1U << eq->log_size, index = eq->pi & (nent - 1);
+	u64 off = (u64)index * CX_EQE_SIZE;
+	unsigned int pg = off >> eq->page_shift;
+
+	if (pg >= eq->npages)
+		return;
+	memcpy(&eqe.data, data, len);
+	/* The driver tells a new entry from an old one by this bit. */
+	eqe.owner = (eq->pi >> eq->log_size) & 1;
+	if (cx_guest_rw(dev, eq->pages[pg] + (off & ((1ULL << eq->page_shift) - 1)),
+			&eqe, sizeof(eqe), true))
+		return;
+	eq->pi++;
+	if (eq->intr < MOKKA_CX_VECTORS && cx->irq[eq->intr])
+		eventfd_signal(cx->irq[eq->intr]);
+}
+
+/* The queue that asked for events of this type, if one did. */
+static struct mokka_cx_eq *cx_eq_for(struct mokka_cx *cx, u8 type)
+{
+	unsigned int i;
+
+	for (i = 0; i < CX_EQS; i++)
+		if (cx->eq[i].valid && cx->eq[i].events & BIT_ULL(type))
+			return &cx->eq[i];
+	return NULL;
+}
+
 static u32 cx_new_id(struct mokka_cx *cx)
 {
 	return ++cx->next_id;
+}
+
+static int cx_create_eq(struct mokka_cx *cx, const void *in, size_t inlen,
+			void *out)
+{
+	const void *eqc = MLX5_ADDR_OF(create_eq_in, in, eq_context_entry);
+	const __be64 *mask = MLX5_ADDR_OF(create_eq_in, in, event_bitmask);
+	const __be64 *pas = MLX5_ADDR_OF(create_eq_in, in, pas);
+	struct mokka_cx_eq *eq;
+	unsigned int i, n;
+
+	if (inlen < MLX5_ST_SZ_BYTES(create_eq_in))
+		return MLX5_CMD_STAT_BAD_PARAM_ERR;
+	for (n = 0; n < CX_EQS && cx->eq[n].valid; n++)
+		;
+	if (n == CX_EQS)
+		return MLX5_CMD_STAT_NO_RES_ERR;
+	eq = &cx->eq[n];
+
+	memset(eq, 0, sizeof(*eq));
+	eq->npages = (inlen - MLX5_ST_SZ_BYTES(create_eq_in)) / sizeof(*pas);
+	if (eq->npages > CX_EQ_PAGES)
+		return MLX5_CMD_STAT_NO_RES_ERR;
+	for (i = 0; i < eq->npages; i++)
+		eq->pages[i] = be64_to_cpu(pas[i]);
+	eq->log_size = MLX5_GET(eqc, eqc, log_eq_size);
+	eq->page_shift = MLX5_GET(eqc, eqc, log_page_size) + MLX5_ADAPTER_PAGE_SHIFT;
+	eq->intr = MLX5_GET(eqc, eqc, intr);
+	eq->events = be64_to_cpu(mask[0]);
+	eq->valid = true;
+	MLX5_SET(create_eq_out, out, eq_number, n);
+	return 0;
 }
 
 /* What the device can do: little, and with one InfiniBand port. */
@@ -173,6 +267,7 @@ static void cx_general_caps(void *cap)
 	MLX5_SET(cmd_hca_cap, cap, max_wqe_sz_sq, 512);
 	MLX5_SET(cmd_hca_cap, cap, max_wqe_sz_rq, 512);
 	MLX5_SET(cmd_hca_cap, cap, log_max_mcg, 8);
+	MLX5_SET(cmd_hca_cap, cap, max_num_eqs, CX_EQS);
 }
 
 static void cx_vport_context(struct mokka_cx *cx, void *ctx)
@@ -253,6 +348,12 @@ static u8 cx_command(struct mokka_cx *cx, const void *in, size_t inlen,
 	case MLX5_CMD_OP_ALLOC_UAR:
 		MLX5_SET(alloc_uar_out, out, uar,
 			 CX_FIRST_UAR + cx->next_uar++ % CX_UARS);
+		break;
+	case MLX5_CMD_OP_CREATE_EQ:
+		return cx_create_eq(cx, in, inlen, out);
+	case MLX5_CMD_OP_DESTROY_EQ:
+		p = &cx->eq[MLX5_GET(destroy_eq_in, in, eq_number) % CX_EQS];
+		memset(p, 0, sizeof(struct mokka_cx_eq));
 		break;
 	case MLX5_CMD_OP_ALLOC_PD:
 		MLX5_SET(alloc_pd_out, out, pd, cx_new_id(cx));
@@ -337,7 +438,9 @@ static void cx_run_command(struct mokka_cx *cx, struct device *dev,
 	u64 cmdq = ((u64)cx->cmdq_h << 32) | cx->cmdq_l;
 	u64 entry = cmdq + ((u64)idx << CX_LOG_STRIDE);
 	struct mlx5_cmd_layout lay;
+	struct mokka_cx_eq *eq;
 	size_t inlen, outlen, inroom, outroom;
+	__be32 vector;
 	void *in, *out;
 	u8 status = MLX5_CMD_STAT_INT_ERR;
 
@@ -368,6 +471,8 @@ static void cx_run_command(struct mokka_cx *cx, struct device *dev,
 			  inlen - sizeof(lay.in), false))
 		goto done;
 
+	/* Asked for before the command runs: it may be what creates the queue. */
+	eq = cx_eq_for(cx, MLX5_EVENT_TYPE_CMD);
 	status = cx_command(cx, in, inlen, out, outlen);
 	dev_dbg(dev, "command %#x mod %#x: %u\n",
 		MLX5_GET(enable_hca_in, in, opcode),
@@ -387,6 +492,11 @@ done:
 	/* Delivered, and the driver's again. */
 	lay.status_own = 0;
 	cx_guest_rw(dev, entry, &lay, sizeof(lay), true);
+	if (eq) {
+		vector = cpu_to_be32(BIT(idx));
+		cx_post_event(cx, dev, eq, MLX5_EVENT_TYPE_CMD, &vector,
+			      sizeof(vector));
+	}
 }
 
 static u32 cx_reg_read(struct mokka_cx *cx, u32 off)
@@ -451,4 +561,55 @@ ssize_t mokka_cx_rw(struct mokka_cx *cx, struct device *dev, char __user *buf,
 	if (!write && copy_to_user(buf, bytes, count))
 		return -EFAULT;
 	return count;
+}
+
+/*
+ * The interrupts of a simulated device have no path through the machine's
+ * interrupt controllers. The VMM hands over an eventfd for each vector it
+ * wants to hear of, and signalling that is the whole delivery.
+ */
+long mokka_cx_set_irqs(struct mokka_cx *cx, unsigned long arg)
+{
+	size_t minsz = offsetofend(struct vfio_irq_set, count);
+	struct vfio_irq_set hdr;
+	struct eventfd_ctx *ctx;
+	unsigned int i;
+	s32 fd;
+
+	if (copy_from_user(&hdr, (void __user *)arg, minsz))
+		return -EFAULT;
+	if (hdr.index != VFIO_PCI_MSIX_IRQ_INDEX)
+		return -ENOTTY;
+	if (hdr.argsz < minsz || hdr.start >= MOKKA_CX_VECTORS ||
+	    hdr.count > MOKKA_CX_VECTORS - hdr.start)
+		return -EINVAL;
+	if (!(hdr.flags & VFIO_IRQ_SET_ACTION_TRIGGER))
+		return 0;
+
+	mutex_lock(&cx->lock);
+	if (hdr.flags & VFIO_IRQ_SET_DATA_NONE && !hdr.count) {
+		for (i = 0; i < MOKKA_CX_VECTORS; i++) {
+			if (cx->irq[i])
+				eventfd_ctx_put(cx->irq[i]);
+			cx->irq[i] = NULL;
+		}
+	} else if (hdr.flags & VFIO_IRQ_SET_DATA_EVENTFD) {
+		for (i = 0; i < hdr.count; i++) {
+			if (copy_from_user(&fd, (void __user *)arg + minsz +
+						i * sizeof(fd), sizeof(fd))) {
+				mutex_unlock(&cx->lock);
+				return -EFAULT;
+			}
+			ctx = fd < 0 ? NULL : eventfd_ctx_fdget(fd);
+			if (IS_ERR(ctx)) {
+				mutex_unlock(&cx->lock);
+				return PTR_ERR(ctx);
+			}
+			if (cx->irq[hdr.start + i])
+				eventfd_ctx_put(cx->irq[hdr.start + i]);
+			cx->irq[hdr.start + i] = ctx;
+		}
+	}
+	mutex_unlock(&cx->lock);
+	return 0;
 }

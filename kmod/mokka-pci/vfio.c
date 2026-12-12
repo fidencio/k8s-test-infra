@@ -567,9 +567,15 @@ static long mokka_vfio_ioctl(struct vfio_device *core_vdev, unsigned int cmd,
 			     unsigned long arg)
 {
 	struct mokka_vfio_device *mdev = to_mokka(core_vdev);
+	long ret;
 
 	if (cmd == VFIO_DEVICE_GET_INFO && mdev->cxl_dpa_size)
 		return mokka_cxl_get_info(mdev, arg);
+	if (cmd == VFIO_DEVICE_SET_IRQS && mdev->store->cx) {
+		ret = mokka_cx_set_irqs(mdev->store->cx, arg);
+		if (ret != -ENOTTY)
+			return ret;
+	}
 	return vfio_pci_core_ioctl(core_vdev, cmd, arg);
 }
 

@@ -16,6 +16,7 @@
 #define MOKKA_CFG_SIZE 256
 #define MOKKA_PM_CAP 0x40
 #define MOKKA_VPD_CAP 0x48
+#define MOKKA_MSIX_CAP 0x50
 #define MOKKA_VPD_SIZE 128
 #define MOKKA_CLASS_INFINIBAND 0x0207
 
@@ -418,6 +419,21 @@ static void mokka_gpu_vpd(struct mokka_gpu *gpu, const char *name, bool sw_mng,
 	gpu->cfg[MOKKA_PM_CAP + PCI_CAP_LIST_NEXT] = MOKKA_VPD_CAP;
 	gpu->cfg[MOKKA_VPD_CAP + PCI_CAP_LIST_ID] = PCI_CAP_ID_VPD;
 	mokka_put_le16(&gpu->wmask[MOKKA_VPD_CAP + PCI_VPD_ADDR], 0xffff);
+
+	/*
+	 * The mlx5 driver takes its commands' completions as interrupts, so
+	 * the device has to have some. See connectx.c.
+	 */
+	gpu->cfg[MOKKA_VPD_CAP + PCI_CAP_LIST_NEXT] = MOKKA_MSIX_CAP;
+	gpu->cfg[MOKKA_MSIX_CAP + PCI_CAP_LIST_ID] = PCI_CAP_ID_MSIX;
+	mokka_put_le16(&gpu->cfg[MOKKA_MSIX_CAP + PCI_MSIX_FLAGS],
+		       MOKKA_CX_VECTORS - 1);
+	mokka_put_le16(&gpu->wmask[MOKKA_MSIX_CAP + PCI_MSIX_FLAGS],
+		       PCI_MSIX_FLAGS_ENABLE | PCI_MSIX_FLAGS_MASKALL);
+	mokka_put_le32(&gpu->cfg[MOKKA_MSIX_CAP + PCI_MSIX_TABLE],
+		       MOKKA_CX_MSIX_TABLE);
+	mokka_put_le32(&gpu->cfg[MOKKA_MSIX_CAP + PCI_MSIX_PBA],
+		       MOKKA_CX_MSIX_PBA);
 }
 
 static void mokka_gpu_init(struct mokka_gpu *gpu,
