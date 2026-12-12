@@ -14,6 +14,7 @@
 #include "mokka.h"
 
 #define MOKKA_CFG_SIZE 256
+#define MOKKA_PM_CAP 0x40
 
 #define MOKKA_BAR0_SIZE SZ_16M
 #define MOKKA_BAR4_SIZE SZ_32M
@@ -264,6 +265,19 @@ static void mokka_gpu_init(struct mokka_gpu *gpu,
 	mokka_gpu_bar64(gpu, 0, MOKKA_BAR0_SIZE, false);
 	mokka_gpu_bar64(gpu, 2, bar1_size, true);
 	mokka_gpu_bar64(gpu, 4, MOKKA_BAR4_SIZE, true);
+
+	/*
+	 * VFIO users expect to be able to reset the device. A power management
+	 * capability that does not claim to keep state across D3hot gives the
+	 * PCI core a reset method that needs nothing more than a writable
+	 * power state.
+	 */
+	mokka_put_le16(&gpu->cfg[PCI_STATUS], PCI_STATUS_CAP_LIST);
+	gpu->cfg[PCI_CAPABILITY_LIST] = MOKKA_PM_CAP;
+	gpu->cfg[MOKKA_PM_CAP + PCI_CAP_LIST_ID] = PCI_CAP_ID_PM;
+	mokka_put_le16(&gpu->cfg[MOKKA_PM_CAP + PCI_PM_PMC], 3);
+	mokka_put_le16(&gpu->wmask[MOKKA_PM_CAP + PCI_PM_CTRL],
+		       PCI_PM_CTRL_STATE_MASK);
 }
 
 static const struct irq_domain_ops mokka_msi_domain_ops = {
