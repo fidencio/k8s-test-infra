@@ -4,7 +4,9 @@
 #ifndef MOKKA_H
 #define MOKKA_H
 
+#include <linux/mm_types.h>
 #include <linux/pci.h>
+#include <linux/spinlock.h>
 #include <linux/xarray.h>
 
 #define MOKKA_MAX_GPUS 16
@@ -18,6 +20,36 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 void mokka_host_exit(void);
 bool mokka_host_owns(struct pci_bus *bus);
 
+enum mokka_fsp_mailbox {
+	MOKKA_FSP_NONE,
+	MOKKA_FSP_EMEM,
+};
+
+#define MOKKA_FSP_KNOBS 7
+#define MOKKA_FSP_EMEM_WORDS 256
+#define MOKKA_FSP_MSG_WORDS 8
+
+/* See fsp.c. The settings last as long as the module stays loaded. */
+struct mokka_fsp {
+	spinlock_t lock;
+	enum mokka_fsp_mailbox mailbox;
+	/* BAR0 offset of the register firmware reports the mode in. */
+	u32 cc_reg;
+	/* The bit of that register that says protected PCIe is on, if any. */
+	u32 ppcie_bit;
+	/* The mode firmware came up in at the last reset. */
+	u32 cc_state;
+	u16 knobs[MOKKA_FSP_KNOBS];
+
+	u32 emem[MOKKA_FSP_EMEM_WORDS];
+	u32 ememc;
+	u32 emem_at;
+	u32 queue_head;
+	u32 queue_tail;
+	u32 msgq_head;
+	u32 msgq_tail;
+};
+
 /*
  * A GPU's BAR memory: pages by BAR and page index, present only once touched.
  * It belongs to the GPU and not to whoever has the device open, so that it can
@@ -26,10 +58,21 @@ bool mokka_host_owns(struct pci_bus *bus);
 struct mokka_store {
 	struct xarray pages;
 	atomic_t nr_pages;
+	/* BAR0 offset of the register that says firmware has booted, or 0. */
+	u32 boot_complete;
+	struct mokka_fsp fsp;
 };
 
 struct mokka_store *mokka_host_store(struct pci_dev *pdev);
 void mokka_store_free(struct mokka_store *store);
+__le32 *mokka_store_reg(struct mokka_store *store, u32 off);
+void mokka_store_show_mode(struct mokka_store *store);
+
+void mokka_fsp_init(struct mokka_fsp *fsp, enum mokka_fsp_mailbox mailbox,
+		    u32 cc_reg, u32 ppcie_bit);
+void mokka_fsp_reset(struct mokka_fsp *fsp);
+bool mokka_fsp_traps(const struct mokka_fsp *fsp, pgoff_t pgoff);
+vm_fault_t mokka_fsp_fault(struct mokka_store *store, struct vm_fault *vmf);
 
 int mokka_iommu_init(struct device *parent);
 void mokka_iommu_exit(void);

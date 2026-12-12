@@ -24,7 +24,21 @@ struct mokka_model {
 	u16 subsystem_id;
 	const char *name;
 	u64 bar1_size;
+	/*
+	 * BAR0 offset of the register in which firmware reports that it has
+	 * booted, for the models whose confidential computing mode host tools
+	 * read from the device. They wait for it before they read anything.
+	 */
+	u32 boot_complete;
+	/* How host tools reach that firmware, and where it reports the mode. */
+	enum mokka_fsp_mailbox mailbox;
+	u32 cc_reg;
+	u32 ppcie_bit;
 };
+
+#define MOKKA_HOPPER_FSP \
+	.boot_complete = 0x200bc, .mailbox = MOKKA_FSP_EMEM, \
+	.cc_reg = 0x1182cc, .ppcie_bit = BIT(5)
 
 /*
  * One entry per Mokka GPU profile, with the PCI identity and BAR1 size that
@@ -34,7 +48,7 @@ struct mokka_model {
 static const struct mokka_model mokka_models[] = {
 	{ 0x1eb8, 0x12a2, "T4", SZ_256G },
 	{ 0x20b0, 0x134f, "A100", SZ_64G },
-	{ 0x2330, 0x16c1, "H100", SZ_256G },
+	{ 0x2330, 0x16c1, "H100", SZ_256G, MOKKA_HOPPER_FSP },
 	{ 0x26b9, 0x1851, "L40S", SZ_256G },
 	{ 0x2901, 0x1999, "B200", SZ_256G },
 	{ 0x2941, 0x2046, "GB200", SZ_512G },
@@ -130,20 +144,32 @@ static int mokka_cfg_write(struct pci_bus *bus, unsigned int devfn, int where,
 {
 	struct mokka_gpu *gpu = mokka_gpu(bus, devfn);
 	unsigned long flags;
+	u8 *pm_state, pm_before;
 	int i;
 
 	if (!gpu)
 		return PCIBIOS_DEVICE_NOT_FOUND;
 	if (where < 0 || where + size > MOKKA_CFG_SIZE)
 		return PCIBIOS_SUCCESSFUL;
+	pm_state = &gpu->cfg[MOKKA_PM_CAP + PCI_PM_CTRL];
 
 	spin_lock_irqsave(&mokka_host->lock, flags);
+	pm_before = *pm_state & PCI_PM_CTRL_STATE_MASK;
 	for (i = 0; i < size; i++) {
 		u8 mask = gpu->wmask[where + i];
 		u8 byte = val >> (8 * i);
 
 		gpu->cfg[where + i] = (gpu->cfg[where + i] & ~mask) |
 				      (byte & mask);
+	}
+	/*
+	 * The only reset these devices have, and what the kernel does for a
+	 * write to the reset file in sysfs: out of D3hot, the GPU starts over.
+	 */
+	if (pm_before == PCI_D3hot &&
+	    (*pm_state & PCI_PM_CTRL_STATE_MASK) == PCI_D0) {
+		mokka_fsp_reset(&gpu->store.fsp);
+		mokka_store_show_mode(&gpu->store);
 	}
 	spin_unlock_irqrestore(&mokka_host->lock, flags);
 	return PCIBIOS_SUCCESSFUL;
@@ -380,6 +406,9 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 		mokka_gpu_init(gpu, model, device_ids[i], bar1);
 		gpu->bar1_size = bar1;
 		xa_init(&gpu->store.pages);
+		gpu->store.boot_complete = model->boot_complete;
+		mokka_fsp_init(&gpu->store.fsp, model->mailbox, model->cc_reg,
+			       model->ppcie_bit);
 		align = max(align, bar1);
 	}
 

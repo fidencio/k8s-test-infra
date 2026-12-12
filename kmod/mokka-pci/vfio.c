@@ -45,6 +45,31 @@ static unsigned long mokka_bar_key(unsigned int bar, pgoff_t pgoff)
 	return ((unsigned long)bar << 56) | pgoff;
 }
 
+/*
+ * What the page holds before anybody writes to it: zeroes, and in BAR0 what
+ * firmware reports once it has booted.
+ */
+static void mokka_bar_page_init(struct mokka_store *store, unsigned int bar,
+				pgoff_t pgoff, struct page *page)
+{
+	void *va = page_address(page);
+	u32 reg;
+
+	clear_page(va);
+	if (bar)
+		return;
+
+	if (!store->boot_complete)
+		return;
+	reg = store->boot_complete;
+	if (pgoff == reg >> PAGE_SHIFT)
+		*(__le32 *)(va + offset_in_page(reg)) = cpu_to_le32(0xff);
+	reg = store->fsp.cc_reg;
+	if (pgoff == reg >> PAGE_SHIFT)
+		*(__le32 *)(va + offset_in_page(reg)) =
+			cpu_to_le32(store->fsp.cc_state);
+}
+
 static struct page *mokka_bar_page(struct mokka_store *store, unsigned int bar,
 				   pgoff_t pgoff, bool alloc)
 {
@@ -60,7 +85,7 @@ static struct page *mokka_bar_page(struct mokka_store *store, unsigned int bar,
 	page = alloc_page(GFP_KERNEL_ACCOUNT);
 	if (!page)
 		goto err_count;
-	clear_page(page_address(page));
+	mokka_bar_page_init(store, bar, pgoff, page);
 
 	old = xa_cmpxchg(&store->pages, key, NULL, page, GFP_KERNEL);
 	if (old) {
@@ -92,9 +117,35 @@ static void mokka_bar_reset(struct mokka_store *store)
 			__free_page(page);
 			atomic_dec(&store->nr_pages);
 		} else {
-			clear_page(page_address(page));
+			mokka_bar_page_init(store, 0, key, page);
 		}
 	}
+}
+
+/* A BAR0 register as memory, which is all most of them are. */
+__le32 *mokka_store_reg(struct mokka_store *store, u32 off)
+{
+	struct page *page = mokka_bar_page(store, 0, off >> PAGE_SHIFT, true);
+
+	return page ? page_address(page) + offset_in_page(off) : NULL;
+}
+
+/*
+ * Firmware has come up in a mode that may be a new one. Called with
+ * interrupts off, so a page that is not there is left for its first user to
+ * fill in.
+ */
+void mokka_store_show_mode(struct mokka_store *store)
+{
+	u32 reg = store->fsp.cc_reg;
+	struct page *page;
+
+	if (store->fsp.mailbox == MOKKA_FSP_NONE)
+		return;
+	page = xa_load(&store->pages, mokka_bar_key(0, reg >> PAGE_SHIFT));
+	if (page)
+		*(__le32 *)(page_address(page) + offset_in_page(reg)) =
+			cpu_to_le32(store->fsp.cc_state);
 }
 
 /* For when the GPU is gone, and with it every way to reach the pages. */
@@ -269,6 +320,9 @@ static vm_fault_t mokka_sysfs_fault(struct vm_fault *vmf)
 {
 	struct mokka_store *store = vmf->vma->vm_private_data;
 	struct page *page;
+
+	if (mokka_fsp_traps(&store->fsp, vmf->pgoff))
+		return mokka_fsp_fault(store, vmf);
 
 	page = mokka_bar_page(store, 0, vmf->pgoff, true);
 	if (!page)
