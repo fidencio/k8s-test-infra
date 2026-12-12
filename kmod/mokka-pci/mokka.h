@@ -12,6 +12,7 @@
 #define MOKKA_MAX_GPUS 16
 
 struct device;
+struct mokka_cx;
 
 #define MOKKA_VFIO_DRIVER_NAME "mokka-vfio-pci"
 
@@ -78,7 +79,16 @@ struct mokka_store {
 	/* On a switch or a switch-management device, the GPUs of its board. */
 	u32 fabric_gpus;
 	struct mokka_fsp fsp;
+	/* Set for a ConnectX, whose BAR0 is its firmware and not memory. */
+	struct mokka_cx *cx;
 };
+
+/* See connectx.c. */
+struct mokka_cx *mokka_cx_alloc(u64 guid);
+void mokka_cx_reset(struct mokka_cx *cx);
+void mokka_cx_free(struct mokka_cx *cx);
+ssize_t mokka_cx_rw(struct mokka_cx *cx, struct device *dev, char __user *buf,
+		    size_t count, loff_t off, bool write);
 
 struct mokka_store *mokka_host_store(struct pci_dev *pdev);
 void mokka_store_free(struct mokka_store *store);

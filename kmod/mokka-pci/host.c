@@ -625,6 +625,12 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 			continue;
 		mokka_gpu_vpd(gpu, gpu->model->name,
 			      PCI_FUNC(gpu->devfn) < gpu->model->sw_mng, modules);
+		/* A port GUID nobody else has: Mellanox's prefix, and the address. */
+		gpu->store.cx = mokka_cx_alloc(0x0002c90300a1b200ULL | gpu->devfn);
+		if (!gpu->store.cx) {
+			ret = -ENOMEM;
+			goto err_free;
+		}
 	}
 
 	/*

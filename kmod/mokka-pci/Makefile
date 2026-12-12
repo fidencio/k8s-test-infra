@@ -3,7 +3,7 @@
 
 ifneq ($(KERNELRELEASE),)
 obj-m += mokka_pci.o
-mokka_pci-y := main.o host.o iommu.o vfio.o fsp.o
+mokka_pci-y := main.o host.o iommu.o vfio.o fsp.o connectx.o
 else
 KERNEL_BUILD ?= /lib/modules/$(shell uname -r)/build
 

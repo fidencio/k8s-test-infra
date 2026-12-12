@@ -241,6 +241,8 @@ void mokka_store_free(struct mokka_store *store)
 		__free_page(page);
 	xa_destroy(&store->pages);
 	atomic_set(&store->nr_pages, 0);
+	mokka_cx_free(store->cx);
+	store->cx = NULL;
 }
 
 /*
@@ -598,6 +600,10 @@ static int mokka_vfio_open_device(struct vfio_device *core_vdev)
 		return ret;
 	}
 
+	/* So that a VMM does not offer its guest a mapping it will not get. */
+	if (mdev->store->cx)
+		mdev->core.bar_mmap_supported[0] = false;
+
 	vfio_pci_core_finish_enable(&mdev->core);
 	return 0;
 }
@@ -608,6 +614,8 @@ static void mokka_vfio_close_device(struct vfio_device *core_vdev)
 
 	vfio_pci_core_close_device(core_vdev);
 	mokka_bar_reset(store);
+	if (store->cx)
+		mokka_cx_reset(store->cx);
 }
 
 /*
@@ -739,7 +747,11 @@ static ssize_t mokka_vfio_rw(struct vfio_device *core_vdev, char __user *buf,
 		return write ? vfio_pci_core_write(core_vdev, buf, count, ppos) :
 			       vfio_pci_core_read(core_vdev, buf, count, ppos);
 
-	done = mokka_vfio_region_rw(mdev, len, buf, count, *ppos, write);
+	if (mdev->store->cx && !VFIO_PCI_OFFSET_TO_INDEX(*ppos))
+		done = mokka_cx_rw(mdev->store->cx, core_vdev->dev, buf, count,
+				   *ppos & VFIO_PCI_OFFSET_MASK, write);
+	else
+		done = mokka_vfio_region_rw(mdev, len, buf, count, *ppos, write);
 	if (done > 0)
 		*ppos += done;
 	return done;
@@ -767,6 +779,8 @@ static int mokka_vfio_mmap(struct vfio_device *core_vdev,
 
 	if (!len)
 		return vfio_pci_core_mmap(core_vdev, vma);
+	if (mdev->store->cx && !VFIO_PCI_OFFSET_TO_INDEX((loff_t)vma->vm_pgoff << PAGE_SHIFT))
+		return -EINVAL;
 	return mokka_vfio_region_mmap(mdev, len, vma);
 }
 
