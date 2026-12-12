@@ -18,12 +18,18 @@
 
 #define MOKKA_BAR0_SIZE SZ_16M
 #define MOKKA_BAR4_SIZE SZ_32M
+#define MOKKA_GRACE_MMIO_BASE (96ULL * SZ_1T)
 
 struct mokka_model {
 	u16 device_id;
 	u16 subsystem_id;
 	const char *name;
 	u64 bar1_size;
+	/*
+	 * A Grace board, whose GPU talks to its NIC peer to peer without ATS:
+	 * a guest has to see BAR1 at the address the host has it at.
+	 */
+	bool grace;
 	/*
 	 * BAR0 offset of the register in which firmware reports that it has
 	 * booted, for the models whose confidential computing mode host tools
@@ -55,9 +61,11 @@ static const struct mokka_model mokka_models[] = {
 	{ 0x2330, 0x16c1, "H100", SZ_256G, MOKKA_HOPPER_FSP },
 	{ 0x26b9, 0x1851, "L40S", SZ_256G },
 	{ 0x2901, 0x1999, "B200", SZ_256G, MOKKA_BLACKWELL_FSP },
-	{ 0x2941, 0x2046, "GB200", SZ_512G, MOKKA_BLACKWELL_FSP },
+	{ 0x2941, 0x2046, "GB200", SZ_512G, .grace = true,
+	  MOKKA_BLACKWELL_FSP },
 	/* The profile says 768 GiB, which is not a size a BAR can have. */
-	{ 0x31c2, 0x21f1, "GB300", SZ_1T, MOKKA_BLACKWELL_FSP },
+	{ 0x31c2, 0x21f1, "GB300", SZ_1T, .grace = true,
+	  MOKKA_BLACKWELL_FSP },
 	{ 0x3041, 0x221a, "VR NVL72", SZ_512G, MOKKA_RUBIN_FSP },
 };
 
@@ -81,6 +89,7 @@ struct mokka_gpu {
 	u8 cfg[MOKKA_CFG_SIZE];
 	u8 wmask[MOKKA_CFG_SIZE];
 	u64 bar1_size;
+	bool grace;
 	u8 devfn;
 	struct mokka_store store;
 };
@@ -355,6 +364,13 @@ bool mokka_host_owns(struct pci_bus *bus)
 	return mokka_host && bus->ops == &mokka_pci_ops;
 }
 
+bool mokka_host_is_grace(struct pci_dev *pdev)
+{
+	struct mokka_gpu *gpu = mokka_gpu(pdev->bus, pdev->devfn);
+
+	return gpu && gpu->grace;
+}
+
 struct mokka_store *mokka_host_store(struct pci_dev *pdev)
 {
 	struct mokka_gpu *gpu = mokka_gpu(pdev->bus, pdev->devfn);
@@ -388,7 +404,7 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 {
 	struct pci_host_bridge *bridge;
 	struct mokka_host *host;
-	u64 window = 0, align = MOKKA_BAR4_SIZE;
+	u64 window = 0, align = MOKKA_BAR4_SIZE, lowest = SZ_4G;
 	unsigned int i;
 	int ret;
 
@@ -409,10 +425,19 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 		gpu->devfn = PCI_DEVFN(i + 1, 0);
 		mokka_gpu_init(gpu, model, device_ids[i], bar1);
 		gpu->bar1_size = bar1;
+		gpu->grace = model->grace;
 		xa_init(&gpu->store.pages);
 		gpu->store.boot_complete = model->boot_complete;
 		mokka_fsp_init(&gpu->store.fsp, model->mailbox, model->cc_reg,
 			       model->ppcie_bit);
+		/*
+		 * A VMM that gives a guest the host's addresses on Grace keeps
+		 * the upper half of the guest's PCI window, from 96 TiB up,
+		 * for them and lets firmware allocate below. It leaves a host
+		 * address outside that half to the guest to reassign.
+		 */
+		if (model->grace)
+			lowest = MOKKA_GRACE_MMIO_BASE;
 		align = max(align, bar1);
 	}
 
@@ -427,8 +452,21 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 	window = ALIGN(window, align);
 	host->mem.name = "mokka-pci";
 	host->mem.flags = IORESOURCE_MEM;
-	ret = allocate_resource(&iomem_resource, &host->mem, window, SZ_4G,
+	ret = allocate_resource(&iomem_resource, &host->mem, window, lowest,
 				iomem_resource.end, align, NULL, NULL);
+	if (ret && lowest == MOKKA_GRACE_MMIO_BASE) {
+		/*
+		 * Not a Grace machine: its address space ends below where
+		 * Grace has its PCIe memory. The GPUs still work, they only
+		 * cannot be given their host addresses in a guest.
+		 */
+		dev_notice(parent,
+			   "no room at %llu TiB, the GPUs are not at Grace addresses\n",
+			   MOKKA_GRACE_MMIO_BASE >> 40);
+		ret = allocate_resource(&iomem_resource, &host->mem, window,
+					SZ_4G, iomem_resource.end, align, NULL,
+					NULL);
+	}
 	if (ret) {
 		dev_err(parent,
 			"no room for %llu MiB of BARs, try a smaller bar1_size\n",

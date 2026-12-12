@@ -19,6 +19,7 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 		    unsigned int gpus, u64 bar1_size);
 void mokka_host_exit(void);
 bool mokka_host_owns(struct pci_bus *bus);
+bool mokka_host_is_grace(struct pci_dev *pdev);
 
 enum mokka_fsp_mailbox {
 	MOKKA_FSP_NONE,

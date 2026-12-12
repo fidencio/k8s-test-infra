@@ -29,6 +29,16 @@
  */
 #define MOKKA_BAR_MAX_PAGES (SZ_64M >> PAGE_SHIFT)
 
+/*
+ * A Grace board's GPU reaches its NIC peer to peer by host address, so a
+ * guest can only use that if it has BAR1 where the host does. A real GPU does
+ * not say where the host has it; this one does, in a register block of its
+ * own in BAR0, so that a guest can tell whether its VMM arranged it.
+ */
+#define MOKKA_HOST_ADDR_OFFSET SZ_128K
+#define MOKKA_HOST_ADDR_MAGIC 0x41484f4d /* "MOHA" */
+#define MOKKA_FRAMEBUFFER_BAR 2
+
 struct mokka_vfio_device {
 	struct vfio_pci_core_device core;
 	struct mokka_store *store;
@@ -235,6 +245,27 @@ static int mokka_vfio_region_mmap(struct mokka_vfio_device *mdev, u64 len,
 	return 0;
 }
 
+static int mokka_host_addr_open(struct mokka_vfio_device *mdev)
+{
+	struct pci_dev *pdev = mdev->core.pdev;
+	u64 addr = pci_resource_start(pdev, MOKKA_FRAMEBUFFER_BAR);
+	struct page *page;
+	__le32 *regs;
+
+	if (!mokka_host_is_grace(pdev))
+		return 0;
+
+	page = mokka_bar_page(mdev->store, 0,
+			      MOKKA_HOST_ADDR_OFFSET >> PAGE_SHIFT, true);
+	if (!page)
+		return -ENOMEM;
+	regs = page_address(page) + offset_in_page(MOKKA_HOST_ADDR_OFFSET);
+	regs[0] = cpu_to_le32(MOKKA_HOST_ADDR_MAGIC);
+	regs[1] = cpu_to_le32(lower_32_bits(addr));
+	regs[2] = cpu_to_le32(upper_32_bits(addr));
+	return 0;
+}
+
 static int mokka_vfio_init_dev(struct vfio_device *core_vdev)
 {
 	struct mokka_vfio_device *mdev = to_mokka(core_vdev);
@@ -253,6 +284,13 @@ static int mokka_vfio_open_device(struct vfio_device *core_vdev)
 	ret = vfio_pci_core_enable(&mdev->core);
 	if (ret)
 		return ret;
+
+	ret = mokka_host_addr_open(mdev);
+	if (ret) {
+		vfio_pci_core_disable(&mdev->core);
+		mokka_bar_reset(mdev->store);
+		return ret;
+	}
 
 	vfio_pci_core_finish_enable(&mdev->core);
 	return 0;
