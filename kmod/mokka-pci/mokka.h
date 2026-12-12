@@ -36,5 +36,6 @@ void mokka_iommu_exit(void);
 
 int mokka_vfio_init(void);
 void mokka_vfio_exit(void);
+void mokka_vfio_sysfs_attach(struct pci_dev *pdev);
 
 #endif

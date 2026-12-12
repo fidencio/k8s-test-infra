@@ -76,7 +76,11 @@ err_count:
 	return NULL;
 }
 
-/* Returns the GPU to its state before the guest had it. */
+/*
+ * Returns the GPU to its state before the guest had it. Nothing maps the
+ * pages of the device file any more, but BAR0 may still be mapped through
+ * sysfs, so its pages are wiped where they are.
+ */
 static void mokka_bar_reset(struct mokka_store *store)
 {
 	struct page *page;
@@ -209,6 +213,109 @@ static void mokka_vfio_close_device(struct vfio_device *core_vdev)
 
 	vfio_pci_core_close_device(core_vdev);
 	mokka_bar_reset(store);
+}
+
+/*
+ * Host tools reach BAR0 through the resource0 file in sysfs, whoever the GPU
+ * is bound to. The PCI core's file maps the BAR's address, which has nothing
+ * behind it, so the file is served from the same pages the guest sees.
+ */
+static struct mokka_store *mokka_sysfs_store(struct kobject *kobj)
+{
+	return mokka_host_store(to_pci_dev(kobj_to_dev(kobj)));
+}
+
+static ssize_t mokka_sysfs_rw(struct kobject *kobj, char *buf, loff_t off,
+			      size_t count, bool write)
+{
+	struct mokka_store *store = mokka_sysfs_store(kobj);
+	size_t done = 0;
+
+	while (done < count) {
+		size_t n = min_t(size_t, count - done,
+				 PAGE_SIZE - offset_in_page(off));
+		struct page *page = mokka_bar_page(store, 0, off >> PAGE_SHIFT,
+						   true);
+
+		if (!page)
+			return done ?: -ENOMEM;
+		if (write)
+			memcpy(page_address(page) + offset_in_page(off),
+			       buf + done, n);
+		else
+			memcpy(buf + done,
+			       page_address(page) + offset_in_page(off), n);
+		done += n;
+		off += n;
+	}
+	return done;
+}
+
+static ssize_t mokka_sysfs_read(struct file *file, struct kobject *kobj,
+				const struct bin_attribute *attr, char *buf,
+				loff_t off, size_t count)
+{
+	return mokka_sysfs_rw(kobj, buf, off, count, false);
+}
+
+static ssize_t mokka_sysfs_write(struct file *file, struct kobject *kobj,
+				 const struct bin_attribute *attr, char *buf,
+				 loff_t off, size_t count)
+{
+	return mokka_sysfs_rw(kobj, buf, off, count, true);
+}
+
+static vm_fault_t mokka_sysfs_fault(struct vm_fault *vmf)
+{
+	struct mokka_store *store = vmf->vma->vm_private_data;
+	struct page *page;
+
+	page = mokka_bar_page(store, 0, vmf->pgoff, true);
+	if (!page)
+		return VM_FAULT_SIGBUS;
+	return vmf_insert_pfn(vmf->vma, vmf->address, page_to_pfn(page));
+}
+
+static const struct vm_operations_struct mokka_sysfs_vm_ops = {
+	.fault = mokka_sysfs_fault,
+};
+
+static int mokka_sysfs_mmap(struct file *file, struct kobject *kobj,
+			    const struct bin_attribute *attr,
+			    struct vm_area_struct *vma)
+{
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+	if (vma->vm_pgoff + vma_pages(vma) > attr->size >> PAGE_SHIFT)
+		return -EINVAL;
+
+	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+	vma->vm_private_data = mokka_sysfs_store(kobj);
+	vma->vm_ops = &mokka_sysfs_vm_ops;
+	return 0;
+}
+
+/*
+ * The attribute stays the PCI core's, which removes and frees it with the
+ * device; only what backs it changes.
+ */
+void mokka_vfio_sysfs_attach(struct pci_dev *pdev)
+{
+	struct bin_attribute *attr = pdev->res_attr[0];
+
+	if (!attr)
+		return;
+
+	sysfs_remove_bin_file(&pdev->dev.kobj, attr);
+	attr->f_mapping = NULL;
+	attr->read = mokka_sysfs_read;
+	attr->write = mokka_sysfs_write;
+	attr->mmap = mokka_sysfs_mmap;
+	if (sysfs_create_bin_file(&pdev->dev.kobj, attr)) {
+		pci_warn(pdev, "no resource0 file, host tools cannot read the GPU\n");
+		pdev->res_attr[0] = NULL;
+		kfree(attr);
+	}
 }
 
 /* Returns the BAR length when pos addresses a BAR, 0 otherwise. */

@@ -235,6 +235,8 @@ static int mokka_host_scan(struct pci_host_bridge *bridge)
 	}
 
 	pci_bus_add_devices(bridge->bus);
+	list_for_each_entry(pdev, &bridge->bus->devices, bus_list)
+		mokka_vfio_sysfs_attach(pdev);
 	pci_unlock_rescan_remove();
 	return 0;
 }
