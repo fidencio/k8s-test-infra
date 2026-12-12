@@ -477,6 +477,58 @@ static void mokka_mmio_done(struct pt_regs *regs, const struct mokka_mmio *io,
 		mokka_mmio_flags(regs, io, val);
 	regs->ip += io->len;
 }
+#elif defined(CONFIG_ARM64)
+static unsigned long mokka_mmio_pc(struct pt_regs *regs)
+{
+	return regs->pc;
+}
+
+/*
+ * LDR and STR of a W register, with an immediate or a register offset and no
+ * writeback of the base.
+ */
+static int mokka_mmio_decode(struct pt_regs *regs, struct mokka_mmio *io)
+{
+	__le32 raw;
+	u32 insn;
+
+	if (compat_user_mode(regs))
+		return -EOPNOTSUPP;
+	if (copy_from_user_nofault(&raw, (void __user *)regs->pc, sizeof(raw)))
+		return -EAGAIN;
+	insn = le32_to_cpu(raw);
+
+	/* 32 bits, a general register, and no sign extension. */
+	if ((insn & 0xfe800000) != 0xb8000000)
+		return -EOPNOTSUPP;
+	if (!(insn & BIT(24))) {
+		u32 kind = insn & (BIT(21) | 0xc00);
+
+		/* Unscaled immediate, or register offset. */
+		if (kind != 0 && kind != (BIT(21) | 0x800))
+			return -EOPNOTSUPP;
+	}
+
+	io->op = insn & BIT(22) ? MOKKA_MMIO_LOAD : MOKKA_MMIO_STORE;
+	io->reg = insn & 31;
+	io->len = 4;
+	/* Register 31 is the zero register here. */
+	if (io->reg == 31) {
+		io->reg = -1;
+		io->val = 0;
+	} else {
+		io->val = regs->regs[io->reg];
+	}
+	return 0;
+}
+
+static void mokka_mmio_done(struct pt_regs *regs, const struct mokka_mmio *io,
+			    u32 val)
+{
+	if (io->op == MOKKA_MMIO_LOAD && io->reg >= 0)
+		regs->regs[io->reg] = val;
+	regs->pc += io->len;
+}
 #else
 static unsigned long mokka_mmio_pc(struct pt_regs *regs)
 {
