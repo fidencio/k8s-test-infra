@@ -9,6 +9,7 @@
  * mock NVML library answers every query in userspace.
  */
 
+#include <linux/acpi.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
@@ -127,6 +128,124 @@ static int nv_information_show(struct seq_file *m, void *v)
 }
 
 /*
+ * The Rubin GPU is a CXL Type-2 device: its memory is reached through a CXL
+ * HDM decoder, not a BAR, and the real driver cannot start without it. In a
+ * guest that memory is only there if the VMM mapped it and pointed the
+ * decoder at a CXL fixed memory window, so that is what is checked here; a
+ * VMM that passes the device through as plain PCI leaves the decoder at the
+ * host's address, which is in no window the guest was given.
+ */
+#define NV_CXL_DEVICE_ID 0x3041
+/* Where the simulated device has its CXL component registers, in BAR0. */
+#define NV_CXL_REGS_OFFSET SZ_64K
+#define NV_CXL_REGS_SIZE SZ_4K
+#define NV_CXL_CAP_ARRAY_ID 0x0001
+#define NV_CXL_CAP_ID_HDM 0x0005
+#define NV_CXL_HDM0_BASE_LO 0x10
+#define NV_CXL_HDM0_BASE_HI 0x14
+#define NV_CXL_HDM0_SIZE_LO 0x18
+#define NV_CXL_HDM0_SIZE_HI 0x1c
+#define NV_CXL_HDM0_CTRL 0x20
+#define NV_CXL_HDM_CTRL_COMMITTED BIT(10)
+
+/* Whether a CXL fixed memory window from the ACPI CEDT holds the range. */
+static bool nv_cxl_window_holds(u64 base, u64 size)
+{
+	struct acpi_table_header *cedt;
+	struct acpi_cedt_header *entry;
+	void *pos, *end;
+	bool held = false;
+
+	if (ACPI_FAILURE(acpi_get_table(ACPI_SIG_CEDT, 0, &cedt)))
+		return false;
+
+	end = (void *)cedt + cedt->length;
+	for (pos = cedt + 1; pos + sizeof(*entry) <= end; pos += entry->length) {
+		struct acpi_cedt_cfmws *window = pos;
+
+		entry = pos;
+		if (entry->length < sizeof(*entry))
+			break;
+		if (entry->type != ACPI_CEDT_TYPE_CFMWS ||
+		    entry->length < sizeof(*window))
+			continue;
+		if (base >= window->base_hpa &&
+		    base + size <= window->base_hpa + window->window_size) {
+			held = true;
+			break;
+		}
+	}
+	acpi_put_table(cedt);
+	return held;
+}
+
+static int nv_cxl_check(struct pci_dev *pdev)
+{
+	u32 header, entry = 0, ctrl, pattern = 0x4d4f4b41;
+	void __iomem *regs, *hdm;
+	u32 *mem;
+	u64 base, size;
+	int i, ret = 0;
+
+	regs = ioremap(pci_resource_start(pdev, 0) + NV_CXL_REGS_OFFSET,
+		       NV_CXL_REGS_SIZE);
+	if (!regs)
+		return -ENOMEM;
+
+	header = readl(regs);
+	if ((header & 0xffff) != NV_CXL_CAP_ARRAY_ID) {
+		pci_err(pdev, "no CXL component registers\n");
+		ret = -ENXIO;
+		goto out;
+	}
+	for (i = 1; i <= header >> 24; i++) {
+		entry = readl(regs + 4 * i);
+		if ((entry & 0xffff) == NV_CXL_CAP_ID_HDM)
+			break;
+	}
+	if (i > header >> 24) {
+		pci_err(pdev, "no CXL HDM decoder\n");
+		ret = -ENXIO;
+		goto out;
+	}
+
+	hdm = regs + (entry >> 20);
+	ctrl = readl(hdm + NV_CXL_HDM0_CTRL);
+	base = (u64)readl(hdm + NV_CXL_HDM0_BASE_HI) << 32 |
+	       readl(hdm + NV_CXL_HDM0_BASE_LO);
+	size = (u64)readl(hdm + NV_CXL_HDM0_SIZE_HI) << 32 |
+	       readl(hdm + NV_CXL_HDM0_SIZE_LO);
+
+	if (!(ctrl & NV_CXL_HDM_CTRL_COMMITTED) ||
+	    !nv_cxl_window_holds(base, size)) {
+		pci_err(pdev, "CXL device memory %#llx+%#llx is in no CXL fixed memory window: the VMM did not set up CXL for this device\n",
+			base, size);
+		ret = -ENXIO;
+		goto out;
+	}
+
+	/* Only now is the address known to be the guest's to touch. */
+	mem = memremap(base, PAGE_SIZE, MEMREMAP_WB);
+	if (!mem) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	*mem = pattern;
+	if (*mem != pattern) {
+		pci_err(pdev, "CXL device memory at %#llx does not hold what is written to it\n",
+			base);
+		ret = -EIO;
+	} else {
+		pci_info(pdev, "CXL device memory: %llu MiB at %#llx\n",
+			 size >> 20, base);
+	}
+	memunmap(mem);
+out:
+	iounmap(regs);
+	return ret;
+}
+
+/*
  * On a Grace board the GPU and the NIC exchange data peer to peer by host
  * address, with no ATS to translate for a guest, so a guest can only take
  * part with BAR1 at the address the host has it at. The simulated GPU says
@@ -174,6 +293,11 @@ static int nv_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 
+	if (pdev->device == NV_CXL_DEVICE_ID) {
+		ret = nv_cxl_check(pdev);
+		if (ret)
+			return ret;
+	}
 	nv_host_addr_check(gpu);
 
 	gpu->minor = ida_alloc_max(&nv_minors, NV_MAX_GPUS - 1, GFP_KERNEL);
