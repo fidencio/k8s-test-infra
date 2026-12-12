@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION
 
-obj-m += nvidia.o
+obj-m += nvidia.o nvidia-uvm.o
 
 KERNEL_BUILD ?= /lib/modules/$(shell uname -r)/build
 
