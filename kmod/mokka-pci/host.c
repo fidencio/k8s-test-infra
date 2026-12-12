@@ -4,6 +4,7 @@
 /* A PCI host bridge whose devices exist only as emulated configuration space. */
 
 #include <linux/ioport.h>
+#include <linux/irqdomain.h>
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
 #include <linux/sizes.h>
@@ -77,6 +78,8 @@ struct mokka_host {
 	struct pci_host_bridge *bridge;
 	struct resource mem;
 	struct resource busn;
+	struct fwnode_handle *msi_fwnode;
+	struct irq_domain *msi_domain;
 	int domain;
 	spinlock_t lock;
 	unsigned int ngpus;
@@ -262,6 +265,44 @@ static void mokka_gpu_init(struct mokka_gpu *gpu,
 	mokka_gpu_bar64(gpu, 4, MOKKA_BAR4_SIZE, true);
 }
 
+static const struct irq_domain_ops mokka_msi_domain_ops = {
+};
+
+/*
+ * The devices cannot raise interrupts at all, so their MSIs are trivially
+ * isolated. Saying so through an MSI domain is what lets them be handed to
+ * userspace without allow_unsafe_interrupts.
+ */
+static int mokka_msi_domain_init(struct mokka_host *host)
+{
+	struct irq_domain_info info = {
+		.size = 1,
+		.hwirq_max = 1,
+		.ops = &mokka_msi_domain_ops,
+		.domain_flags = IRQ_DOMAIN_FLAG_ISOLATED_MSI,
+	};
+	struct irq_domain *domain;
+
+	host->msi_fwnode = irq_domain_alloc_named_fwnode("mokka-msi");
+	if (!host->msi_fwnode)
+		return -ENOMEM;
+
+	info.fwnode = host->msi_fwnode;
+	domain = irq_domain_instantiate(&info);
+	if (IS_ERR(domain)) {
+		irq_domain_free_fwnode(host->msi_fwnode);
+		return PTR_ERR(domain);
+	}
+	host->msi_domain = domain;
+	return 0;
+}
+
+static void mokka_msi_domain_exit(struct mokka_host *host)
+{
+	irq_domain_remove(host->msi_domain);
+	irq_domain_free_fwnode(host->msi_fwnode);
+}
+
 bool mokka_host_owns(struct pci_bus *bus)
 {
 	return mokka_host && bus->ops == &mokka_pci_ops;
@@ -328,6 +369,10 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 	host->busn.start = 0;
 	host->busn.end = 0;
 
+	ret = mokka_msi_domain_init(host);
+	if (ret)
+		goto err_mem;
+
 	/*
 	 * Kata, among others, parses the domain of a PCI address as 16 bits.
 	 * Stay within that, and at the top of it, away from the segments that
@@ -336,7 +381,7 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 	host->domain = pci_bus_find_emul_domain_nr(0, 0xff00, U16_MAX);
 	if (host->domain < 0) {
 		ret = host->domain;
-		goto err_mem;
+		goto err_msi;
 	}
 
 	bridge = pci_alloc_host_bridge(0);
@@ -354,6 +399,7 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 	bridge->dev.parent = parent;
 	/* Keep the BARs where mokka_gpu_place() put them. */
 	bridge->preserve_config = 1;
+	dev_set_msi_domain(&bridge->dev, host->msi_domain);
 	bridge->sysdata = &host->sysdata;
 	bridge->ops = &mokka_pci_ops;
 	pci_add_resource(&bridge->windows, &host->busn);
@@ -372,10 +418,12 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 err_domain_x86:
 #if !defined(CONFIG_X86)
 	/* The bridge owned the domain number and released it. */
-	goto err_mem;
+	goto err_msi;
 #endif
 err_domain:
 	pci_bus_release_emul_domain_nr(host->domain);
+err_msi:
+	mokka_msi_domain_exit(host);
 err_mem:
 	release_resource(&host->mem);
 err_free:
@@ -399,6 +447,7 @@ void mokka_host_exit(void)
 #if defined(CONFIG_X86)
 	pci_bus_release_emul_domain_nr(host->domain);
 #endif
+	mokka_msi_domain_exit(host);
 	release_resource(&host->mem);
 	mokka_host = NULL;
 	kfree(host);
