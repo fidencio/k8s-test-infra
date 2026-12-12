@@ -13,6 +13,7 @@
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/idr.h>
+#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/proc_fs.h>
@@ -65,6 +66,9 @@ static const char *nv_model_name(const struct pci_dev *pdev)
 
 struct nv_gpu {
 	struct pci_dev *pdev;
+	/* On a Grace board: whether BAR1 is where the host has it. */
+	bool host_addr_known;
+	bool host_addr_kept;
 	int minor;
 	struct proc_dir_entry *proc;
 };
@@ -115,8 +119,44 @@ static int nv_information_show(struct seq_file *m, void *v)
 	seq_printf(m, "Bus Type: \t PCIe\n");
 	seq_printf(m, "Bus Location: \t %s\n", pci_name(gpu->pdev));
 	seq_printf(m, "Device Minor: \t %d\n", gpu->minor);
+	if (gpu->host_addr_known)
+		seq_printf(m, "Peer-to-peer: \t %s\n", gpu->host_addr_kept ?
+			   "BAR1 at host address" : "unusable, BAR1 not at host address");
 	seq_printf(m, "GPU Excluded:\t No\n");
 	return 0;
+}
+
+/*
+ * On a Grace board the GPU and the NIC exchange data peer to peer by host
+ * address, with no ATS to translate for a guest, so a guest can only take
+ * part with BAR1 at the address the host has it at. The simulated GPU says
+ * where that is; the rest of the driver does not depend on it, so the result
+ * is reported and not enforced.
+ */
+#define NV_HOST_ADDR_OFFSET SZ_128K
+#define NV_HOST_ADDR_MAGIC 0x41484f4d
+#define NV_FRAMEBUFFER_BAR 2
+
+static void nv_host_addr_check(struct nv_gpu *gpu)
+{
+	struct pci_dev *pdev = gpu->pdev;
+	void __iomem *regs;
+	u64 host, guest = pci_resource_start(pdev, NV_FRAMEBUFFER_BAR);
+
+	regs = ioremap(pci_resource_start(pdev, 0) + NV_HOST_ADDR_OFFSET, 12);
+	if (!regs)
+		return;
+	if (readl(regs) == NV_HOST_ADDR_MAGIC) {
+		host = (u64)readl(regs + 8) << 32 | readl(regs + 4);
+		gpu->host_addr_known = true;
+		gpu->host_addr_kept = host == guest;
+		if (gpu->host_addr_kept)
+			pci_info(pdev, "BAR1 at the host's address %#llx\n", host);
+		else
+			pci_warn(pdev, "BAR1 is at %#llx here and %#llx on the host: peer-to-peer with the NIC cannot work\n",
+				 guest, host);
+	}
+	iounmap(regs);
 }
 
 static int nv_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -133,6 +173,8 @@ static int nv_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = pcim_enable_device(pdev);
 	if (ret)
 		return ret;
+
+	nv_host_addr_check(gpu);
 
 	gpu->minor = ida_alloc_max(&nv_minors, NV_MAX_GPUS - 1, GFP_KERNEL);
 	if (gpu->minor < 0)
