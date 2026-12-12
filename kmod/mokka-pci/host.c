@@ -63,6 +63,7 @@ struct mokka_gpu {
 	u8 wmask[MOKKA_CFG_SIZE];
 	u64 bar1_size;
 	u8 devfn;
+	struct mokka_store store;
 };
 
 struct mokka_host {
@@ -308,6 +309,13 @@ bool mokka_host_owns(struct pci_bus *bus)
 	return mokka_host && bus->ops == &mokka_pci_ops;
 }
 
+struct mokka_store *mokka_host_store(struct pci_dev *pdev)
+{
+	struct mokka_gpu *gpu = mokka_gpu(pdev->bus, pdev->devfn);
+
+	return gpu ? &gpu->store : NULL;
+}
+
 int mokka_host_init(struct device *parent, const u16 *device_ids,
 		    unsigned int gpus, u64 bar1_size)
 {
@@ -334,6 +342,7 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 		gpu->devfn = PCI_DEVFN(i + 1, 0);
 		mokka_gpu_init(gpu, model, device_ids[i], bar1);
 		gpu->bar1_size = bar1;
+		xa_init(&gpu->store.pages);
 		align = max(align, bar1);
 	}
 
@@ -427,6 +436,8 @@ err_msi:
 err_mem:
 	release_resource(&host->mem);
 err_free:
+	for (i = 0; i < host->ngpus; i++)
+		mokka_store_free(&host->gpus[i].store);
 	kfree(host);
 	return ret;
 }
@@ -434,6 +445,7 @@ err_free:
 void mokka_host_exit(void)
 {
 	struct mokka_host *host = mokka_host;
+	unsigned int i;
 
 	if (!host)
 		return;
@@ -449,6 +461,8 @@ void mokka_host_exit(void)
 #endif
 	mokka_msi_domain_exit(host);
 	release_resource(&host->mem);
+	for (i = 0; i < host->ngpus; i++)
+		mokka_store_free(&host->gpus[i].store);
 	mokka_host = NULL;
 	kfree(host);
 }

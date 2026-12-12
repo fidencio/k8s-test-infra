@@ -87,8 +87,14 @@ static int __init mokka_init(void)
 	if (ret)
 		goto err_iommu;
 
+	ret = mokka_vfio_init();
+	if (ret)
+		goto err_host;
+
 	return 0;
 
+err_host:
+	mokka_host_exit();
 err_iommu:
 	mokka_iommu_exit();
 err_pdev:
@@ -99,6 +105,7 @@ module_init(mokka_init);
 
 static void __exit mokka_exit(void)
 {
+	mokka_vfio_exit();
 	mokka_host_exit();
 	mokka_iommu_exit();
 	platform_device_unregister(mokka_pdev);
@@ -107,3 +114,4 @@ module_exit(mokka_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Simulated NVIDIA GPUs as assignable PCI devices");
+MODULE_IMPORT_NS("IOMMUFD");
