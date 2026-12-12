@@ -30,6 +30,52 @@
 #define MOKKA_BAR_MAX_PAGES (SZ_64M >> PAGE_SHIFT)
 
 /*
+ * CXL Type-2 passthrough, as the VFIO series for it defines it. The series is
+ * not merged, so these are its values and not yet the kernel's.
+ */
+#ifndef VFIO_DEVICE_FLAGS_CXL
+#define VFIO_DEVICE_FLAGS_CXL (1 << 9)
+#define VFIO_DEVICE_INFO_CAP_CXL 6
+struct vfio_device_info_cap_cxl {
+	struct vfio_info_cap_header header;
+	__u8 hdm_regs_bar_index;
+	__u8 reserved[3];
+	__u32 flags;
+#define VFIO_CXL_CAP_FIRMWARE_COMMITTED (1 << 0)
+	__u64 hdm_regs_offset;
+	__u32 dpa_region_index;
+	__u32 comp_regs_region_index;
+};
+#define VFIO_REGION_SUBTYPE_CXL 1
+#define VFIO_REGION_SUBTYPE_CXL_COMP_REGS 2
+#endif
+
+#define MOKKA_CXL_VENDOR_ID 0x1e98
+#define MOKKA_CXL_REGION_TYPE (VFIO_REGION_TYPE_PCI_VENDOR_TYPE | MOKKA_CXL_VENDOR_ID)
+
+/*
+ * Where the CXL component registers sit: in BAR0, on a page of their own for
+ * any page size, with the HDM decoder capability a little way in.
+ */
+#define MOKKA_CXL_REGS_BAR 0
+#define MOKKA_CXL_REGS_OFFSET SZ_64K
+#define MOKKA_CXL_REGS_SIZE SZ_4K
+#define MOKKA_CXL_HDM_OFFSET 0x100
+
+#define MOKKA_CXL_CAP_ARRAY_ID 0x0001
+#define MOKKA_CXL_CAP_ID_HDM 0x0005
+#define MOKKA_CXL_HDM_GLOBAL_CTRL 0x04
+#define MOKKA_CXL_HDM_GLOBAL_ENABLE BIT(1)
+#define MOKKA_CXL_HDM0_BASE_LO 0x10
+#define MOKKA_CXL_HDM0_BASE_HI 0x14
+#define MOKKA_CXL_HDM0_SIZE_LO 0x18
+#define MOKKA_CXL_HDM0_SIZE_HI 0x1c
+#define MOKKA_CXL_HDM0_CTRL 0x20
+#define MOKKA_CXL_HDM_CTRL_LOCK BIT(8)
+#define MOKKA_CXL_HDM_CTRL_COMMIT BIT(9)
+#define MOKKA_CXL_HDM_CTRL_COMMITTED BIT(10)
+
+/*
  * A Grace board's GPU reaches its NIC peer to peer by host address, so a
  * guest can only use that if it has BAR1 where the host does. A real GPU does
  * not say where the host has it; this one does, in a register block of its
@@ -39,9 +85,21 @@
 #define MOKKA_HOST_ADDR_MAGIC 0x41484f4d /* "MOHA" */
 #define MOKKA_FRAMEBUFFER_BAR 2
 
+/*
+ * Where host firmware is taken to have put the device memory. Nothing is
+ * there; what matters is that it is no address a guest has, so a VMM that
+ * leaves the decoder alone hands its guest a decoder it cannot use.
+ */
+#define MOKKA_CXL_HOST_BASE (0x400ULL << 40)
+
 struct mokka_vfio_device {
 	struct vfio_pci_core_device core;
 	struct mokka_store *store;
+	/* Zero for a device that is not CXL. */
+	u64 cxl_dpa_size;
+	unsigned int cxl_dpa_region;
+	unsigned int cxl_regs_region;
+	struct mutex cxl_lock;
 };
 
 static struct mokka_vfio_device *to_mokka(struct vfio_device *core_vdev)
@@ -245,6 +303,150 @@ static int mokka_vfio_region_mmap(struct mokka_vfio_device *mdev, u64 len,
 	return 0;
 }
 
+/* The component registers are a page of BAR0, so both views are one memory. */
+static __le32 *mokka_cxl_regs(struct mokka_vfio_device *mdev)
+{
+	struct page *page = mokka_bar_page(mdev->store, MOKKA_CXL_REGS_BAR,
+					   MOKKA_CXL_REGS_OFFSET >> PAGE_SHIFT,
+					   true);
+
+	return page ? page_address(page) + offset_in_page(MOKKA_CXL_REGS_OFFSET) :
+		      NULL;
+}
+
+/*
+ * The registers as host firmware leaves them: one HDM decoder, committed and
+ * locked over the whole of the device memory.
+ */
+static int mokka_cxl_reset_regs(struct mokka_vfio_device *mdev)
+{
+	__le32 *regs = mokka_cxl_regs(mdev);
+	__le32 *hdm;
+
+	if (!regs)
+		return -ENOMEM;
+	hdm = (void *)regs + MOKKA_CXL_HDM_OFFSET;
+
+	memset(regs, 0, MOKKA_CXL_REGS_SIZE);
+	/* Capability array header: one capability follows. */
+	regs[0] = cpu_to_le32(MOKKA_CXL_CAP_ARRAY_ID | 1 << 16 | 1 << 20 | 1 << 24);
+	regs[1] = cpu_to_le32(MOKKA_CXL_CAP_ID_HDM | 1 << 16 |
+			      MOKKA_CXL_HDM_OFFSET << 20);
+	/* A decoder count field of zero means one decoder. */
+	hdm[MOKKA_CXL_HDM_GLOBAL_CTRL / 4] = cpu_to_le32(MOKKA_CXL_HDM_GLOBAL_ENABLE);
+	hdm[MOKKA_CXL_HDM0_BASE_LO / 4] = cpu_to_le32(lower_32_bits(MOKKA_CXL_HOST_BASE));
+	hdm[MOKKA_CXL_HDM0_BASE_HI / 4] = cpu_to_le32(upper_32_bits(MOKKA_CXL_HOST_BASE));
+	hdm[MOKKA_CXL_HDM0_SIZE_LO / 4] = cpu_to_le32(lower_32_bits(mdev->cxl_dpa_size));
+	hdm[MOKKA_CXL_HDM0_SIZE_HI / 4] = cpu_to_le32(upper_32_bits(mdev->cxl_dpa_size));
+	hdm[MOKKA_CXL_HDM0_CTRL / 4] = cpu_to_le32(MOKKA_CXL_HDM_CTRL_COMMITTED |
+						    MOKKA_CXL_HDM_CTRL_LOCK);
+	return 0;
+}
+
+/* A register write through the shadow region, with a decoder's rules. */
+static void mokka_cxl_reg_write(__le32 *regs, unsigned int off, u32 val)
+{
+	__le32 *hdm = (void *)regs + MOKKA_CXL_HDM_OFFSET;
+	bool locked = le32_to_cpu(hdm[MOKKA_CXL_HDM0_CTRL / 4]) &
+		      MOKKA_CXL_HDM_CTRL_LOCK;
+
+	switch (off) {
+	case MOKKA_CXL_HDM_OFFSET + MOKKA_CXL_HDM0_BASE_LO:
+		val &= 0xf0000000;
+		fallthrough;
+	case MOKKA_CXL_HDM_OFFSET + MOKKA_CXL_HDM0_BASE_HI:
+		if (!locked)
+			regs[off / 4] = cpu_to_le32(val);
+		break;
+	case MOKKA_CXL_HDM_OFFSET + MOKKA_CXL_HDM0_CTRL:
+		/* Committing takes effect at once; there is nothing to wait for. */
+		val &= MOKKA_CXL_HDM_CTRL_LOCK | MOKKA_CXL_HDM_CTRL_COMMIT;
+		if (val & MOKKA_CXL_HDM_CTRL_COMMIT)
+			val |= MOKKA_CXL_HDM_CTRL_COMMITTED;
+		regs[off / 4] = cpu_to_le32(val);
+		break;
+	default:
+		/* Everything else is as firmware left it. */
+		break;
+	}
+}
+
+static ssize_t mokka_cxl_regs_rw(struct vfio_pci_core_device *vdev,
+				 char __user *buf, size_t count, loff_t *ppos,
+				 bool iswrite)
+{
+	struct mokka_vfio_device *mdev = to_mokka(&vdev->vdev);
+	loff_t off = *ppos & VFIO_PCI_OFFSET_MASK;
+	__le32 *regs;
+	__le32 val;
+	int ret = 0;
+
+	/* Registers are 32 bits wide and accessed whole. */
+	if (count != sizeof(val) || off % sizeof(val) ||
+	    off + sizeof(val) > MOKKA_CXL_REGS_SIZE)
+		return -EINVAL;
+
+	mutex_lock(&mdev->cxl_lock);
+	regs = mokka_cxl_regs(mdev);
+	if (!regs) {
+		ret = -ENOMEM;
+	} else if (iswrite) {
+		if (copy_from_user(&val, buf, sizeof(val)))
+			ret = -EFAULT;
+		else
+			mokka_cxl_reg_write(regs, off, le32_to_cpu(val));
+	} else {
+		val = regs[off / 4];
+		if (copy_to_user(buf, &val, sizeof(val)))
+			ret = -EFAULT;
+	}
+	mutex_unlock(&mdev->cxl_lock);
+	if (ret)
+		return ret;
+
+	*ppos += count;
+	return count;
+}
+
+static ssize_t mokka_cxl_dpa_rw(struct vfio_pci_core_device *vdev,
+				char __user *buf, size_t count, loff_t *ppos,
+				bool iswrite)
+{
+	struct mokka_vfio_device *mdev = to_mokka(&vdev->vdev);
+	ssize_t done;
+
+	done = mokka_vfio_region_rw(mdev, mdev->cxl_dpa_size, buf, count,
+				    *ppos, iswrite);
+	if (done > 0)
+		*ppos += done;
+	return done;
+}
+
+static int mokka_cxl_dpa_mmap(struct vfio_pci_core_device *vdev,
+			      struct vfio_pci_region *region,
+			      struct vm_area_struct *vma)
+{
+	struct mokka_vfio_device *mdev = to_mokka(&vdev->vdev);
+
+	return mokka_vfio_region_mmap(mdev, mdev->cxl_dpa_size, vma);
+}
+
+static void mokka_cxl_region_release(struct vfio_pci_core_device *vdev,
+				     struct vfio_pci_region *region)
+{
+}
+
+static const struct vfio_pci_regops mokka_cxl_dpa_ops = {
+	.rw = mokka_cxl_dpa_rw,
+	.mmap = mokka_cxl_dpa_mmap,
+	.release = mokka_cxl_region_release,
+};
+
+static const struct vfio_pci_regops mokka_cxl_regs_ops = {
+	.rw = mokka_cxl_regs_rw,
+	.release = mokka_cxl_region_release,
+};
+
 static int mokka_host_addr_open(struct mokka_vfio_device *mdev)
 {
 	struct pci_dev *pdev = mdev->core.pdev;
@@ -266,6 +468,94 @@ static int mokka_host_addr_open(struct mokka_vfio_device *mdev)
 	return 0;
 }
 
+/* The device regions vfio-pci-core drops on close, so they are set up on open. */
+static int mokka_cxl_open(struct mokka_vfio_device *mdev)
+{
+	struct vfio_pci_core_device *vdev = &mdev->core;
+	int ret;
+
+	mdev->cxl_dpa_size = mokka_host_cxl_dpa_size(vdev->pdev);
+	if (!mdev->cxl_dpa_size)
+		return 0;
+
+	ret = mokka_cxl_reset_regs(mdev);
+	if (ret)
+		return ret;
+
+	mdev->cxl_dpa_region = VFIO_PCI_NUM_REGIONS + vdev->num_regions;
+	ret = vfio_pci_core_register_dev_region(vdev, MOKKA_CXL_REGION_TYPE,
+			VFIO_REGION_SUBTYPE_CXL, &mokka_cxl_dpa_ops,
+			mdev->cxl_dpa_size,
+			VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE |
+			VFIO_REGION_INFO_FLAG_MMAP, NULL);
+	if (ret)
+		return ret;
+
+	mdev->cxl_regs_region = VFIO_PCI_NUM_REGIONS + vdev->num_regions;
+	return vfio_pci_core_register_dev_region(vdev, MOKKA_CXL_REGION_TYPE,
+			VFIO_REGION_SUBTYPE_CXL_COMP_REGS, &mokka_cxl_regs_ops,
+			MOKKA_CXL_REGS_SIZE,
+			VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE,
+			NULL);
+}
+
+/*
+ * The device info, with what marks a CXL device added to it: the flag, and
+ * the capability that says where its memory and its decoder are.
+ */
+static long mokka_cxl_get_info(struct mokka_vfio_device *mdev,
+			       unsigned long arg)
+{
+	struct vfio_device_info_cap_cxl cap = {
+		.header.id = VFIO_DEVICE_INFO_CAP_CXL,
+		.header.version = 1,
+		.hdm_regs_bar_index = MOKKA_CXL_REGS_BAR,
+		.flags = VFIO_CXL_CAP_FIRMWARE_COMMITTED,
+		.hdm_regs_offset = MOKKA_CXL_REGS_OFFSET,
+		.dpa_region_index = mdev->cxl_dpa_region,
+		.comp_regs_region_index = mdev->cxl_regs_region,
+	};
+	void __user *uarg = (void __user *)arg;
+	struct vfio_device_info info;
+	u32 argsz, need = sizeof(info) + sizeof(cap);
+	long ret;
+
+	if (get_user(argsz, (u32 __user *)uarg))
+		return -EFAULT;
+
+	ret = vfio_pci_core_ioctl(&mdev->core.vdev, VFIO_DEVICE_GET_INFO, arg);
+	if (ret)
+		return ret;
+
+	/* A caller that only wants the fixed part learns how much there is. */
+	memset(&info, 0, sizeof(info));
+	if (copy_from_user(&info, uarg, min_t(u32, argsz, sizeof(info))))
+		return -EFAULT;
+	info.flags |= VFIO_DEVICE_FLAGS_CXL | VFIO_DEVICE_FLAGS_CAPS;
+	if (argsz < need) {
+		info.argsz = need;
+		info.cap_offset = 0;
+	} else {
+		info.argsz = need;
+		info.cap_offset = sizeof(info);
+		if (copy_to_user(uarg + sizeof(info), &cap, sizeof(cap)))
+			return -EFAULT;
+	}
+	if (copy_to_user(uarg, &info, min_t(u32, argsz, sizeof(info))))
+		return -EFAULT;
+	return 0;
+}
+
+static long mokka_vfio_ioctl(struct vfio_device *core_vdev, unsigned int cmd,
+			     unsigned long arg)
+{
+	struct mokka_vfio_device *mdev = to_mokka(core_vdev);
+
+	if (cmd == VFIO_DEVICE_GET_INFO && mdev->cxl_dpa_size)
+		return mokka_cxl_get_info(mdev, arg);
+	return vfio_pci_core_ioctl(core_vdev, cmd, arg);
+}
+
 static int mokka_vfio_init_dev(struct vfio_device *core_vdev)
 {
 	struct mokka_vfio_device *mdev = to_mokka(core_vdev);
@@ -273,6 +563,7 @@ static int mokka_vfio_init_dev(struct vfio_device *core_vdev)
 	mdev->store = mokka_host_store(to_pci_dev(core_vdev->dev));
 	if (!mdev->store)
 		return -ENODEV;
+	mutex_init(&mdev->cxl_lock);
 	return vfio_pci_core_init_dev(core_vdev);
 }
 
@@ -285,7 +576,7 @@ static int mokka_vfio_open_device(struct vfio_device *core_vdev)
 	if (ret)
 		return ret;
 
-	ret = mokka_host_addr_open(mdev);
+	ret = mokka_host_addr_open(mdev) ?: mokka_cxl_open(mdev);
 	if (ret) {
 		vfio_pci_core_disable(&mdev->core);
 		mokka_bar_reset(mdev->store);
@@ -470,7 +761,7 @@ static const struct vfio_device_ops mokka_vfio_ops = {
 	.release = vfio_pci_core_release_dev,
 	.open_device = mokka_vfio_open_device,
 	.close_device = mokka_vfio_close_device,
-	.ioctl = vfio_pci_core_ioctl,
+	.ioctl = mokka_vfio_ioctl,
 	.get_region_info_caps = vfio_pci_ioctl_get_region_info,
 	.device_feature = vfio_pci_core_ioctl_feature,
 	.read = mokka_vfio_read,

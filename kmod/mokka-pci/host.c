@@ -25,6 +25,8 @@ struct mokka_model {
 	u16 subsystem_id;
 	const char *name;
 	u64 bar1_size;
+	/* Device memory reached over CXL rather than through a BAR, if any. */
+	u64 cxl_dpa_size;
 	/*
 	 * A Grace board, whose GPU talks to its NIC peer to peer without ATS:
 	 * a guest has to see BAR1 at the address the host has it at.
@@ -66,7 +68,12 @@ static const struct mokka_model mokka_models[] = {
 	/* The profile says 768 GiB, which is not a size a BAR can have. */
 	{ 0x31c2, 0x21f1, "GB300", SZ_1T, .grace = true,
 	  MOKKA_BLACKWELL_FSP },
-	{ 0x3041, 0x221a, "VR NVL72", SZ_512G, MOKKA_RUBIN_FSP },
+	/*
+	 * A CXL Type-2 device: its memory, rounded up to the 256 MiB that CXL
+	 * decoders work in, is what a VMM has to map for it.
+	 */
+	{ 0x3041, 0x221a, "VR NVL72", SZ_512G, 280ULL * SZ_1G,
+	  MOKKA_RUBIN_FSP },
 };
 
 /* Any device ID is accepted, so that a model missing above still works. */
@@ -89,6 +96,7 @@ struct mokka_gpu {
 	u8 cfg[MOKKA_CFG_SIZE];
 	u8 wmask[MOKKA_CFG_SIZE];
 	u64 bar1_size;
+	u64 cxl_dpa_size;
 	bool grace;
 	u8 devfn;
 	struct mokka_store store;
@@ -371,6 +379,13 @@ bool mokka_host_is_grace(struct pci_dev *pdev)
 	return gpu && gpu->grace;
 }
 
+u64 mokka_host_cxl_dpa_size(struct pci_dev *pdev)
+{
+	struct mokka_gpu *gpu = mokka_gpu(pdev->bus, pdev->devfn);
+
+	return gpu ? gpu->cxl_dpa_size : 0;
+}
+
 struct mokka_store *mokka_host_store(struct pci_dev *pdev)
 {
 	struct mokka_gpu *gpu = mokka_gpu(pdev->bus, pdev->devfn);
@@ -425,6 +440,7 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 		gpu->devfn = PCI_DEVFN(i + 1, 0);
 		mokka_gpu_init(gpu, model, device_ids[i], bar1);
 		gpu->bar1_size = bar1;
+		gpu->cxl_dpa_size = model->cxl_dpa_size;
 		gpu->grace = model->grace;
 		xa_init(&gpu->store.pages);
 		gpu->store.boot_complete = model->boot_complete;
