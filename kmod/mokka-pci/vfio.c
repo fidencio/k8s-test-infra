@@ -84,6 +84,8 @@ struct vfio_device_info_cap_cxl {
 #define MOKKA_HOST_ADDR_OFFSET SZ_128K
 #define MOKKA_HOST_ADDR_MAGIC 0x41484f4d /* "MOHA" */
 #define MOKKA_FRAMEBUFFER_BAR 2
+#define MOKKA_FABRIC_OFFSET SZ_128K
+#define MOKKA_FABRIC_MAGIC 0x41464f4d /* "MOFA" */
 
 /*
  * Where host firmware is taken to have put the device memory. Nothing is
@@ -127,6 +129,19 @@ static void mokka_bar_page_init(struct mokka_store *store, unsigned int bar,
 	if (bar)
 		return;
 
+	if (!pgoff)
+		*(__le32 *)va = cpu_to_le32(store->boot0);
+	/*
+	 * A real switch knows what is wired to it. This one says how many GPUs
+	 * the board has, for whatever stands in for the fabric manager in the
+	 * VM the switch is given to, which sees no GPU.
+	 */
+	if (store->fabric_gpus && pgoff == MOKKA_FABRIC_OFFSET >> PAGE_SHIFT) {
+		__le32 *regs = va + offset_in_page(MOKKA_FABRIC_OFFSET);
+
+		regs[0] = cpu_to_le32(MOKKA_FABRIC_MAGIC);
+		regs[1] = cpu_to_le32(store->fabric_gpus);
+	}
 	if (!store->boot_complete)
 		return;
 	reg = store->boot_complete;
@@ -814,6 +829,7 @@ static void mokka_vfio_remove(struct pci_dev *pdev)
  */
 static const struct pci_device_id mokka_vfio_ids[] = {
 	{ PCI_DRIVER_OVERRIDE_DEVICE_VFIO(PCI_VENDOR_ID_NVIDIA, 0x1eb8) },
+	{ PCI_DRIVER_OVERRIDE_DEVICE_VFIO(PCI_VENDOR_ID_NVIDIA, 0x22a3) },
 	{ PCI_DRIVER_OVERRIDE_DEVICE_VFIO(PCI_VENDOR_ID_NVIDIA, 0x20b0) },
 	{ PCI_DRIVER_OVERRIDE_DEVICE_VFIO(PCI_VENDOR_ID_NVIDIA, 0x2330) },
 	{ PCI_DRIVER_OVERRIDE_DEVICE_VFIO(PCI_VENDOR_ID_NVIDIA, 0x26b9) },

@@ -42,6 +42,13 @@ struct mokka_model {
 	enum mokka_fsp_mailbox mailbox;
 	u32 cc_reg;
 	u32 ppcie_bit;
+	/*
+	 * Not a GPU but part of what connects a board of them: BAR0 and
+	 * nothing else, under the class given here.
+	 */
+	bool fabric;
+	u16 class;
+	u32 boot0;
 };
 
 #define MOKKA_HOPPER_FSP \
@@ -60,6 +67,15 @@ struct mokka_model {
 static const struct mokka_model mokka_models[] = {
 	{ 0x1eb8, 0x12a2, "T4", SZ_256G },
 	{ 0x20b0, 0x134f, "A100", SZ_64G },
+	/*
+	 * The NVLink switch of an H100 or H200 board, which has four: a bridge
+	 * by its class, with no mode but protected PCIe, which it shares with
+	 * the GPUs it connects.
+	 */
+	{ 0x22a3, 0, "NVSwitch LS10", MOKKA_BAR0_SIZE, .fabric = true,
+	  .class = PCI_CLASS_BRIDGE_OTHER,
+	  .boot0 = 0x7000a1, .boot_complete = 0x660bc,
+	  .mailbox = MOKKA_FSP_EMEM, .cc_reg = 0x28c50, .ppcie_bit = BIT(0) },
 	{ 0x2330, 0x16c1, "H100", SZ_256G, MOKKA_HOPPER_FSP },
 	{ 0x26b9, 0x1851, "L40S", SZ_256G },
 	{ 0x2901, 0x1999, "B200", SZ_256G, MOKKA_BLACKWELL_FSP },
@@ -98,7 +114,10 @@ struct mokka_gpu {
 	u64 bar1_size;
 	u64 cxl_dpa_size;
 	bool grace;
+	bool fabric;
 	u8 devfn;
+	/* The module slot of a GPU on its board, from 1. */
+	u8 module;
 	struct mokka_store store;
 };
 
@@ -250,10 +269,31 @@ static void mokka_gpu_bar_at(struct mokka_gpu *gpu, int bar, u64 addr)
  */
 static void mokka_gpu_place(struct mokka_gpu *gpu, u64 base)
 {
+	if (gpu->fabric) {
+		mokka_gpu_bar_at(gpu, 0, base);
+		return;
+	}
 	mokka_gpu_bar_at(gpu, 2, base);
 	mokka_gpu_bar_at(gpu, 4, base + gpu->bar1_size);
 	mokka_gpu_bar_at(gpu, 0, base + gpu->bar1_size + MOKKA_BAR4_SIZE);
 }
+
+/*
+ * Firmware labels the slots of a board, and the kernel shows the label of a
+ * device where ACPI or SMBIOS has one. It is how a host tells which of its
+ * GPUs a fabric manager means, which knows them by module slot alone. There is
+ * no firmware behind these devices, so the file is made here, in the spelling
+ * DGX firmware uses.
+ */
+static ssize_t label_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mokka_gpu *gpu = mokka_gpu(pdev->bus, pdev->devfn);
+
+	return sysfs_emit(buf, "GPU%u, SMX%u\n", gpu->module - 1, gpu->module);
+}
+static DEVICE_ATTR_RO(label);
 
 /*
  * pci_host_probe() without the reassignment: the BARs stay where
@@ -282,8 +322,14 @@ static int mokka_host_scan(struct pci_host_bridge *bridge)
 	}
 
 	pci_bus_add_devices(bridge->bus);
-	list_for_each_entry(pdev, &bridge->bus->devices, bus_list)
+	list_for_each_entry(pdev, &bridge->bus->devices, bus_list) {
+		struct mokka_gpu *gpu = mokka_gpu(pdev->bus, pdev->devfn);
+
 		mokka_vfio_sysfs_attach(pdev);
+		if (gpu && gpu->module &&
+		    device_create_file(&pdev->dev, &dev_attr_label))
+			pci_warn(pdev, "no slot label\n");
+	}
 	pci_unlock_rescan_remove();
 	return 0;
 }
@@ -297,7 +343,8 @@ static void mokka_gpu_init(struct mokka_gpu *gpu,
 	mokka_put_le16(&gpu->cfg[PCI_VENDOR_ID], vendor);
 	mokka_put_le16(&gpu->cfg[PCI_DEVICE_ID], device_id);
 	gpu->cfg[PCI_REVISION_ID] = 0xa1;
-	mokka_put_le16(&gpu->cfg[PCI_CLASS_DEVICE], PCI_CLASS_DISPLAY_3D);
+	mokka_put_le16(&gpu->cfg[PCI_CLASS_DEVICE],
+		       model->class ?: PCI_CLASS_DISPLAY_3D);
 	gpu->cfg[PCI_HEADER_TYPE] = PCI_HEADER_TYPE_NORMAL;
 	mokka_put_le16(&gpu->cfg[PCI_SUBSYSTEM_VENDOR_ID], vendor);
 	mokka_put_le16(&gpu->cfg[PCI_SUBSYSTEM_ID],
@@ -312,8 +359,10 @@ static void mokka_gpu_init(struct mokka_gpu *gpu,
 	gpu->wmask[PCI_INTERRUPT_LINE] = 0xff;
 
 	mokka_gpu_bar64(gpu, 0, MOKKA_BAR0_SIZE, false);
-	mokka_gpu_bar64(gpu, 2, bar1_size, true);
-	mokka_gpu_bar64(gpu, 4, MOKKA_BAR4_SIZE, true);
+	if (!gpu->fabric) {
+		mokka_gpu_bar64(gpu, 2, bar1_size, true);
+		mokka_gpu_bar64(gpu, 4, MOKKA_BAR4_SIZE, true);
+	}
 
 	/*
 	 * VFIO users expect to be able to reset the device. A power management
@@ -420,7 +469,7 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 	struct pci_host_bridge *bridge;
 	struct mokka_host *host;
 	u64 window = 0, align = MOKKA_BAR4_SIZE, lowest = SZ_4G;
-	unsigned int i;
+	unsigned int i, modules = 0;
 	int ret;
 
 	host = kzalloc(struct_size(host, gpus, gpus), GFP_KERNEL);
@@ -432,20 +481,31 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 	for (i = 0; i < gpus; i++) {
 		struct mokka_gpu *gpu = &host->gpus[i];
 		const struct mokka_model *model = mokka_model(device_ids[i]);
-		u64 bar1 = bar1_size ?: model->bar1_size;
+		/* Its one BAR stands in for the block a GPU's BARs take. */
+		u64 bar1 = model->fabric ? model->bar1_size :
+					   bar1_size ?: model->bar1_size;
 
-		dev_info(parent, "slot %u: %04x (%s), %llu MiB framebuffer BAR\n",
-			 i + 1, device_ids[i], model->name, bar1 >> 20);
+		if (model->fabric)
+			dev_info(parent, "slot %u: %04x (%s)\n", i + 1,
+				 device_ids[i], model->name);
+		else
+			dev_info(parent,
+				 "slot %u: %04x (%s), %llu MiB framebuffer BAR\n",
+				 i + 1, device_ids[i], model->name, bar1 >> 20);
 
 		gpu->devfn = PCI_DEVFN(i + 1, 0);
+		gpu->fabric = model->fabric;
+		if (!model->fabric)
+			gpu->module = ++modules;
 		mokka_gpu_init(gpu, model, device_ids[i], bar1);
 		gpu->bar1_size = bar1;
 		gpu->cxl_dpa_size = model->cxl_dpa_size;
 		gpu->grace = model->grace;
 		xa_init(&gpu->store.pages);
 		gpu->store.boot_complete = model->boot_complete;
+		gpu->store.boot0 = model->boot0;
 		mokka_fsp_init(&gpu->store.fsp, model->mailbox, model->cc_reg,
-			       model->ppcie_bit);
+			       !model->fabric, model->ppcie_bit);
 		/*
 		 * A VMM that gives a guest the host's addresses on Grace keeps
 		 * the upper half of the guest's PCI window, from 96 TiB up,
@@ -455,6 +515,13 @@ int mokka_host_init(struct device *parent, const u16 *device_ids,
 		if (model->grace)
 			lowest = MOKKA_GRACE_MMIO_BASE;
 		align = max(align, bar1);
+	}
+	for (i = 0; i < gpus; i++) {
+		struct mokka_gpu *gpu = &host->gpus[i];
+
+		if (!gpu->fabric)
+			continue;
+		gpu->store.fabric_gpus = modules;
 	}
 
 	/*

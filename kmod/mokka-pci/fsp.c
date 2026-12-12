@@ -70,11 +70,12 @@ static u16 *mokka_fsp_knob(struct mokka_fsp *fsp, u32 id)
 }
 
 void mokka_fsp_init(struct mokka_fsp *fsp, enum mokka_fsp_mailbox mailbox,
-		    u32 cc_reg, u32 ppcie_bit)
+		    u32 cc_reg, bool cc, u32 ppcie_bit)
 {
 	spin_lock_init(&fsp->lock);
 	fsp->mailbox = mailbox;
 	fsp->cc_reg = cc_reg;
+	fsp->cc = cc;
 	fsp->ppcie_bit = ppcie_bit;
 }
 
@@ -90,7 +91,7 @@ void mokka_fsp_reset(struct mokka_fsp *fsp)
 		return;
 
 	spin_lock(&fsp->lock);
-	if (*mokka_fsp_knob(fsp, MOKKA_KNOB_CCM))
+	if (fsp->cc && *mokka_fsp_knob(fsp, MOKKA_KNOB_CCM))
 		state = *mokka_fsp_knob(fsp, MOKKA_KNOB_CCD) ? 3 : 1;
 	if (*mokka_fsp_knob(fsp, MOKKA_KNOB_PPCIE))
 		state |= fsp->ppcie_bit;

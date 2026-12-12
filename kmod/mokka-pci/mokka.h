@@ -38,6 +38,8 @@ struct mokka_fsp {
 	enum mokka_fsp_mailbox mailbox;
 	/* BAR0 offset of the register firmware reports the mode in. */
 	u32 cc_reg;
+	/* Whether there is a mode at all, which an NVSwitch has not. */
+	bool cc;
 	/* The bit of that register that says protected PCIe is on, if any. */
 	u32 ppcie_bit;
 	/* The mode firmware came up in at the last reset. */
@@ -71,6 +73,10 @@ struct mokka_store {
 	atomic_t nr_pages;
 	/* BAR0 offset of the register that says firmware has booted, or 0. */
 	u32 boot_complete;
+	/* What the first register reads as, where a tool tells chips apart by it. */
+	u32 boot0;
+	/* On a switch or a switch-management device, the GPUs of its board. */
+	u32 fabric_gpus;
 	struct mokka_fsp fsp;
 };
 
@@ -80,7 +86,7 @@ __le32 *mokka_store_reg(struct mokka_store *store, u32 off);
 void mokka_store_show_mode(struct mokka_store *store);
 
 void mokka_fsp_init(struct mokka_fsp *fsp, enum mokka_fsp_mailbox mailbox,
-		    u32 cc_reg, u32 ppcie_bit);
+		    u32 cc_reg, bool cc, u32 ppcie_bit);
 void mokka_fsp_reset(struct mokka_fsp *fsp);
 bool mokka_fsp_traps(const struct mokka_fsp *fsp, pgoff_t pgoff);
 vm_fault_t mokka_fsp_fault(struct mokka_store *store, struct vm_fault *vmf);

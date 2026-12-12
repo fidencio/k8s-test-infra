@@ -16,7 +16,7 @@
  */
 static char gpus[5 * MOKKA_MAX_GPUS] = "2330";
 module_param_string(gpus, gpus, sizeof(gpus), 0444);
-MODULE_PARM_DESC(gpus, "Comma-separated hex PCI device IDs, one simulated GPU each");
+MODULE_PARM_DESC(gpus, "Comma-separated hex PCI device IDs, one simulated GPU each; 22a3 is an NVSwitch");
 
 static ulong bar1_size;
 module_param(bar1_size, ulong, 0444);
