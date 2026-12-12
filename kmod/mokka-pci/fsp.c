@@ -31,6 +31,16 @@
 #define MOKKA_MSGQ_HEAD 0x8f2c90
 #define MOKKA_MSGQ_TAIL 0x8f2c94
 
+/* Blackwell and Rubin: one mailbox in each direction. */
+#define MOKKA_MNOC_INFO_SEND 0x8f1f04
+#define MOKKA_MNOC_RDATA_SEND 0x8f1f08
+#define MOKKA_MNOC_INFO_RECV 0x8f1f84
+#define MOKKA_MNOC_WDATA_RECV 0x8f1f88
+#define MOKKA_MNOC_SIZE_MASK 0xfffff
+#define MOKKA_MNOC_NEW_MSG BIT(20)
+#define MOKKA_MNOC_READY BIT(24)
+#define MOKKA_MNOC_CREDITS BIT(26)
+
 /* A message: two header words, then the command and what it carries. */
 #define MOKKA_MCTP_HEADER 0xc0000000
 #define MOKKA_MCTP_MSG(type) (0x0010de7e | (u32)(type) << 24)
@@ -93,6 +103,11 @@ void mokka_fsp_reset(struct mokka_fsp *fsp)
 	fsp->queue_tail = 0;
 	fsp->msgq_head = 0;
 	fsp->msgq_tail = 0;
+	fsp->cmd_len = 0;
+	fsp->cmd_expected = 0;
+	fsp->resp_len = 0;
+	fsp->resp_at = 0;
+	fsp->info_send = 0;
 	spin_unlock(&fsp->lock);
 }
 
@@ -200,6 +215,55 @@ static bool mokka_emem_access(struct mokka_fsp *fsp, u32 off, u32 *val,
 	return true;
 }
 
+static bool mokka_mnoc_access(struct mokka_fsp *fsp, u32 off, u32 *val,
+			      bool write)
+{
+	switch (off) {
+	case MOKKA_MNOC_INFO_RECV:
+		if (!write) {
+			*val = MOKKA_MNOC_READY | MOKKA_MNOC_CREDITS;
+		} else if (*val & MOKKA_MNOC_NEW_MSG) {
+			fsp->cmd_len = 0;
+			fsp->cmd_expected = (*val & MOKKA_MNOC_SIZE_MASK) / 4;
+			if (fsp->cmd_expected > MOKKA_FSP_MSG_WORDS)
+				fsp->cmd_expected = 0;
+		}
+		return true;
+	case MOKKA_MNOC_WDATA_RECV:
+		if (!write) {
+			*val = 0;
+			return true;
+		}
+		if (fsp->cmd_len >= fsp->cmd_expected)
+			return true;
+		fsp->cmd[fsp->cmd_len++] = *val;
+		if (fsp->cmd_len < fsp->cmd_expected)
+			return true;
+
+		fsp->resp_at = 0;
+		fsp->resp_len = mokka_fsp_answer(fsp, fsp->cmd, fsp->cmd_len,
+						 fsp->resp);
+		fsp->cmd_expected = 0;
+		if (fsp->resp_len)
+			fsp->info_send = MOKKA_MNOC_READY | fsp->resp_len * 4;
+		return true;
+	case MOKKA_MNOC_INFO_SEND:
+		if (!write)
+			*val = fsp->info_send;
+		return true;
+	case MOKKA_MNOC_RDATA_SEND:
+		if (write)
+			return true;
+		*val = 0;
+		if (fsp->resp_at < fsp->resp_len)
+			*val = fsp->resp[fsp->resp_at++];
+		if (fsp->resp_at == fsp->resp_len)
+			fsp->info_send = 0;
+		return true;
+	}
+	return false;
+}
+
 /* False for a register that is no part of the mailbox, which is memory. */
 static bool mokka_fsp_access(struct mokka_fsp *fsp, u32 off, u32 *val,
 			     bool write)
@@ -208,7 +272,10 @@ static bool mokka_fsp_access(struct mokka_fsp *fsp, u32 off, u32 *val,
 	bool ret;
 
 	spin_lock_irqsave(&fsp->lock, flags);
-	ret = mokka_emem_access(fsp, off, val, write);
+	if (fsp->mailbox == MOKKA_FSP_EMEM)
+		ret = mokka_emem_access(fsp, off, val, write);
+	else
+		ret = mokka_mnoc_access(fsp, off, val, write);
 	spin_unlock_irqrestore(&fsp->lock, flags);
 	return ret;
 }
@@ -219,6 +286,9 @@ bool mokka_fsp_traps(const struct mokka_fsp *fsp, pgoff_t pgoff)
 	case MOKKA_FSP_EMEM:
 		return pgoff >= MOKKA_EMEMC >> PAGE_SHIFT &&
 		       pgoff <= MOKKA_MSGQ_TAIL >> PAGE_SHIFT;
+	case MOKKA_FSP_MNOC:
+		return pgoff >= MOKKA_MNOC_INFO_SEND >> PAGE_SHIFT &&
+		       pgoff <= MOKKA_MNOC_WDATA_RECV >> PAGE_SHIFT;
 	default:
 		return false;
 	}

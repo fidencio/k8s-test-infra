@@ -39,6 +39,10 @@ struct mokka_model {
 #define MOKKA_HOPPER_FSP \
 	.boot_complete = 0x200bc, .mailbox = MOKKA_FSP_EMEM, \
 	.cc_reg = 0x1182cc, .ppcie_bit = BIT(5)
+#define MOKKA_BLACKWELL_FSP \
+	.boot_complete = 0x200bc, .mailbox = MOKKA_FSP_MNOC, .cc_reg = 0x590
+#define MOKKA_RUBIN_FSP \
+	.boot_complete = 0xad00bc, .mailbox = MOKKA_FSP_MNOC, .cc_reg = 0x590
 
 /*
  * One entry per Mokka GPU profile, with the PCI identity and BAR1 size that
@@ -50,11 +54,11 @@ static const struct mokka_model mokka_models[] = {
 	{ 0x20b0, 0x134f, "A100", SZ_64G },
 	{ 0x2330, 0x16c1, "H100", SZ_256G, MOKKA_HOPPER_FSP },
 	{ 0x26b9, 0x1851, "L40S", SZ_256G },
-	{ 0x2901, 0x1999, "B200", SZ_256G },
-	{ 0x2941, 0x2046, "GB200", SZ_512G },
+	{ 0x2901, 0x1999, "B200", SZ_256G, MOKKA_BLACKWELL_FSP },
+	{ 0x2941, 0x2046, "GB200", SZ_512G, MOKKA_BLACKWELL_FSP },
 	/* The profile says 768 GiB, which is not a size a BAR can have. */
-	{ 0x31c2, 0x21f1, "GB300", SZ_1T },
-	{ 0x3041, 0x221a, "VR NVL72", SZ_512G },
+	{ 0x31c2, 0x21f1, "GB300", SZ_1T, MOKKA_BLACKWELL_FSP },
+	{ 0x3041, 0x221a, "VR NVL72", SZ_512G, MOKKA_RUBIN_FSP },
 };
 
 /* Any device ID is accepted, so that a model missing above still works. */

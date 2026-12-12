@@ -23,6 +23,7 @@ bool mokka_host_owns(struct pci_bus *bus);
 enum mokka_fsp_mailbox {
 	MOKKA_FSP_NONE,
 	MOKKA_FSP_EMEM,
+	MOKKA_FSP_MNOC,
 };
 
 #define MOKKA_FSP_KNOBS 7
@@ -48,6 +49,14 @@ struct mokka_fsp {
 	u32 queue_tail;
 	u32 msgq_head;
 	u32 msgq_tail;
+
+	u32 cmd[MOKKA_FSP_MSG_WORDS];
+	unsigned int cmd_len;
+	unsigned int cmd_expected;
+	u32 resp[MOKKA_FSP_MSG_WORDS];
+	unsigned int resp_len;
+	unsigned int resp_at;
+	u32 info_send;
 };
 
 /*
