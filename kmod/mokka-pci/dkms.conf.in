@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION
+
+PACKAGE_NAME="mokka-pci"
+PACKAGE_VERSION="@VERSION@"
+
+BUILT_MODULE_NAME[0]="mokka_pci"
+# Ignored where the distribution has a directory of its own for DKMS modules.
+DEST_MODULE_LOCATION[0]="/kernel/drivers/misc"
+
+# DKMS appends KERNELRELEASE= to an unquoted make, and the Makefile takes that
+# variable to mean it is being read by the kernel's build system.
+MAKE[0]="'make' KERNEL_BUILD=${kernel_source_dir} MOKKA_VERSION=${PACKAGE_VERSION}"
+CLEAN="true"
+
+# Rebuild for every kernel the node boots into.
+AUTOINSTALL="yes"
+
+# A kernel the module cannot be built for is skipped, where a failed build
+# would fail the installation of that kernel's packages on some distributions.
+# 7.0 is the oldest kernel the module was built and run on.
+BUILD_EXCLUSIVE_KERNEL="^([7-9]|[1-9][0-9]+)\\."
+BUILD_EXCLUSIVE_ARCH="x86_64|aarch64"
+BUILD_EXCLUSIVE_CONFIG="CONFIG_PCI CONFIG_IOMMU_API CONFIG_IOMMUFD CONFIG_VFIO_PCI_CORE"

@@ -6,3 +6,5 @@
 .*.cmd
 Module.symvers
 modules.order
+mokka-pci-*/
+*.dkms.tar.gz
