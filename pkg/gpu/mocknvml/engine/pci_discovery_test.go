@@ -100,6 +100,7 @@ func TestPCIDiscoveredConfigNeedsNVIDIADriver(t *testing.T) {
 	config, err := pciDiscoveredConfig()
 	require.NoError(t, err)
 	require.Nil(t, config)
+	require.True(t, pciGPUsLackDriver())
 }
 
 // Existing installs describe their GPUs in a config file, and that has to

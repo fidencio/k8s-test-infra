@@ -95,6 +95,13 @@ func (e *Engine) Init() nvml.Return {
 		return nvml.SUCCESS
 	}
 
+	// With no config file the GPUs are the ones on the PCI bus, and a bus
+	// whose GPUs the driver has not bound is a machine without the driver.
+	if resolveConfigPath() == "" && pciGPUsLackDriver() {
+		debugLog("[ENGINE] GPUs on the PCI bus, none bound to the NVIDIA driver\n")
+		return nvml.ERROR_DRIVER_NOT_LOADED
+	}
+
 	// Create the server on the first init only. After a full shutdown the
 	// existing one is reused: injected failures, ECC counters, call counters
 	// and undelivered Xid events model hardware state, which survives

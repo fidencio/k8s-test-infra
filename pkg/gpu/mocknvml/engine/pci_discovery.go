@@ -74,6 +74,13 @@ func discoverPCIGPUs() (gpus []pciGPU, unbound int) {
 	return gpus, unbound
 }
 
+// pciGPUsLackDriver reports GPUs on the PCI bus with none of them bound to the
+// NVIDIA driver, which is the state NVML answers "driver not loaded" in.
+func pciGPUsLackDriver() bool {
+	gpus, unbound := discoverPCIGPUs()
+	return len(gpus) == 0 && unbound > 0
+}
+
 func readSysfsHex(path string) (uint64, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
