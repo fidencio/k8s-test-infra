@@ -67,6 +67,7 @@ struct config {
 	int port;
 	char bind[64];
 	char socket[108];
+	char topology[256];
 };
 
 static void say(int priority, const char *fmt, ...)
@@ -364,6 +365,9 @@ static void read_config(const char *path, struct config *cfg)
 			snprintf(cfg->bind, sizeof(cfg->bind), "%s", value);
 		else if (!strcmp(line, "FM_CMD_UNIX_SOCKET_PATH"))
 			snprintf(cfg->socket, sizeof(cfg->socket), "%s", value);
+		else if (!strcmp(line, "TOPOLOGY_FILE_PATH"))
+			snprintf(cfg->topology, sizeof(cfg->topology), "%s",
+				 value);
 	}
 	fclose(f);
 }
@@ -438,6 +442,17 @@ int main(int argc, char **argv)
 	if (!gpus || gpus > FM_MAX_NUM_GPUS) {
 		say(LOG_ERR, "%u fabric devices of a board with %u GPUs",
 		    switches, gpus);
+		return 1;
+	}
+	/*
+	 * With switches of its own the real daemon reads the board's topology
+	 * from this directory and exits without it. The files are not looked
+	 * at here, but an image in which the directory is out of reach has to
+	 * fail as it would with the real daemon.
+	 */
+	if (!guid && cfg.topology[0] && access(cfg.topology, R_OK | X_OK) < 0) {
+		say(LOG_ERR, "cannot open the topology directory %s",
+		    cfg.topology);
 		return 1;
 	}
 	build_table(gpus);
