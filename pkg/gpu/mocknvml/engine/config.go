@@ -102,6 +102,17 @@ func LoadConfig() *Config {
 		warnLog("Failed to load YAML config from %s: %v, falling back to defaults\n", configPath, err)
 	}
 
+	// With no config file at all, GPUs on the PCI bus say what to simulate.
+	if configPath == "" {
+		yamlConfig, err := pciDiscoveredConfig()
+		if err != nil {
+			warnLog("Failed to build a config from the PCI bus: %v, falling back to defaults\n", err)
+		} else if yamlConfig != nil {
+			applyYAMLConfig(config, yamlConfig, configPath)
+			return config
+		}
+	}
+
 	// Fall back to environment variable overrides
 	if num := os.Getenv("MOCK_NVML_NUM_DEVICES"); num != "" {
 		if val, err := strconv.Atoi(num); err == nil && val >= 0 {
