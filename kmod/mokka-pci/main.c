@@ -115,3 +115,7 @@ module_exit(mokka_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Simulated NVIDIA GPUs as assignable PCI devices");
 MODULE_IMPORT_NS("IOMMUFD");
+/* Set by a packaged build; DKMS compares it to decide what to replace. */
+#ifdef MOKKA_VERSION
+MODULE_VERSION(MOKKA_VERSION);
+#endif

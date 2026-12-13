@@ -4,6 +4,9 @@
 ifneq ($(KERNELRELEASE),)
 obj-m += mokka_pci.o
 mokka_pci-y := main.o host.o iommu.o vfio.o fsp.o connectx.o
+ifneq ($(MOKKA_VERSION),)
+ccflags-y += -DMOKKA_VERSION='"$(MOKKA_VERSION)"'
+endif
 else
 KERNEL_BUILD ?= /lib/modules/$(shell uname -r)/build
 
