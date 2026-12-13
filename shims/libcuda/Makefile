@@ -32,8 +32,12 @@ $(LIB_NAME): $(LIB_REALNAME)
 	ln -sf $(LIB_REALNAME) $(LIB_SONAME)
 	ln -sf $(LIB_SONAME) $(LIB_NAME)
 
+# The soname is what ldconfig and the container toolkit's hooks name the
+# libcuda.so.1 link after; without one neither creates it, and a program
+# linked against libcuda.so.1 does not find the library.
 $(LIB_REALNAME):
-	go build -buildmode=c-shared -o $(LIB_REALNAME) ./bridge
+	CGO_LDFLAGS_ALLOW='-soname' CGO_LDFLAGS='-Wl,-soname,$(LIB_SONAME)' \
+		go build -buildmode=c-shared -o $(LIB_REALNAME) ./bridge
 
 clean:
 	rm -f $(LIB_NAME)*
