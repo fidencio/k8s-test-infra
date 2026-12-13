@@ -68,6 +68,9 @@ func ResetEngine() {
 // NewEngine creates a new CUDA engine with default or environment-configured state.
 func NewEngine() *Engine {
 	deviceCount := DefaultDeviceCount
+	if bound, present := countPCIGPUs(); present > 0 {
+		deviceCount = bound
+	}
 	// Fallback: shared NVML config for device count
 	if num := os.Getenv("MOCK_NVML_NUM_DEVICES"); num != "" {
 		if val, err := strconv.Atoi(num); err == nil && val >= 0 {
